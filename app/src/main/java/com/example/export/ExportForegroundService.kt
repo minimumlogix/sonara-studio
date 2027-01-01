@@ -262,12 +262,12 @@ class ExportForegroundService : Service() {
                         speedMultiplier = update.speedMultiplier,
                         etaSeconds = update.etaSeconds,
                     )
-                    if (now - lastDbWriteWall >= 320L || update.progress - lastDbProgress >= 0.04f) {
+                    if (now - lastDbWriteWall >= 280L || update.progress - lastDbProgress >= 0.03f) {
                         lastDbWriteWall = now
                         lastDbProgress = update.progress
                         val snapshot = activeState
                         serviceScope.launch {
-                            if (!isTerminal.get()) {
+                            if (!isTerminal.get() && snapshot.progress >= activeState.progress - 0.001f) {
                                 repository.updateExportJob(snapshot)
                             }
                         }

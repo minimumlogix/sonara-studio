@@ -47,6 +47,9 @@ class AudioDspProcessor(sampleRate: Int, channels: Int) {
     // Adaptive RMS tracker for loudness normalization
     private var rmsEnv = 0.16f
 
+    // Reusable scratch buffer for PCM16 conversion during offline export
+    private var pcmScratchFloat = FloatArray(0)
+
     data class DspParams(
         val eqBands: FloatArray = FloatArray(10),
         val fadeInMs: Long = 0L,
@@ -185,6 +188,7 @@ class AudioDspProcessor(sampleRate: Int, channels: Int) {
         val hasEq = p.eqBands.any { abs(it) >= 0.05f }
         val hasNoise = p.ambientNoise != NoiseType.NONE && p.ambientNoiseMix > 0.005f
         val hasFades = p.fadeInMs > 10L || p.fadeOutMs > 10L
+        if (!hasEq && !hasNoise && !hasFades && !p.normalizeLufs) return
         val targetRms = 0.19f // ~ -14 LUFS equivalent perceptual level
         val envAlpha = (1f / (sr * 0.18f)).coerceIn(0.0001f, 0.01f)
 
@@ -239,12 +243,23 @@ class AudioDspProcessor(sampleRate: Int, channels: Int) {
     /** Convenience wrapper for little-endian interleaved PCM16 byte arrays (used in ExportRenderer). */
     fun processPcm16Bytes(bytes: ByteArray, offset: Int, length: Int, startTimeMs: Long) {
         if (bypassed || length < 2 * channelCount) return
-        val sampleCount = (length / 2)
+        val p = params
+        val hasAny = p.eqBands.any { abs(it) >= 0.05f } ||
+            p.fadeInMs > 10L ||
+            p.fadeOutMs > 10L ||
+            (p.ambientNoise != NoiseType.NONE && p.ambientNoiseMix > 0.005f) ||
+            p.normalizeLufs
+        if (!hasAny) return
+        val sampleCount = length / 2
         val frameCount = sampleCount / channelCount
         if (frameCount <= 0) return
-        val floatBuf = FloatArray(frameCount * channelCount)
+        val totalSamples = frameCount * channelCount
+        if (pcmScratchFloat.size < totalSamples) {
+            pcmScratchFloat = FloatArray(totalSamples)
+        }
+        val floatBuf = pcmScratchFloat
         var bytePos = offset
-        for (i in floatBuf.indices) {
+        for (i in 0 until totalSamples) {
             val lo = bytes[bytePos].toInt() and 0xFF
             val hi = bytes[bytePos + 1].toInt()
             val s16 = ((hi shl 8) or lo).toShort()
@@ -253,7 +268,7 @@ class AudioDspProcessor(sampleRate: Int, channels: Int) {
         }
         processInterleavedFloat(floatBuf, frameCount, startTimeMs)
         bytePos = offset
-        for (i in floatBuf.indices) {
+        for (i in 0 until totalSamples) {
             val s16 = (floatBuf[i] * 32767f).toInt().coerceIn(-32767, 32767)
             bytes[bytePos] = (s16 and 0xFF).toByte()
             bytes[bytePos + 1] = ((s16 shr 8) and 0xFF).toByte()
@@ -332,12 +347,18 @@ class AudioDspProcessor(sampleRate: Int, channels: Int) {
             }
         }
 
-        /** Returns true when any DSP effect differs from neutral/bypass. */
-        fun hasActiveDsp(audio: AudioSettings): Boolean {
+        /** Returns true when any sample-domain DSP effect (EQ, fades, noise, loudness) is active. */
+        fun hasSampleDsp(audio: AudioSettings): Boolean {
             if (audio.eqBands.any { abs(it) >= 0.05f }) return true
             if (audio.fadeInMs > 10L || audio.fadeOutMs > 10L) return true
             if (audio.ambientNoise != NoiseType.NONE && audio.ambientNoiseMix > 0.005f) return true
             if (audio.normalizeLufs) return true
+            return false
+        }
+
+        /** Returns true when any DSP effect differs from neutral/bypass. */
+        fun hasActiveDsp(audio: AudioSettings): Boolean {
+            if (hasSampleDsp(audio)) return true
             if (abs(audio.speed - 1.0f) > 0.02f || audio.pitchSemitones != 0) return true
             return false
         }

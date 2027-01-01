@@ -398,59 +398,122 @@ object AudioSpectrumCache {
                 binsList.add(outBins)
             }
 
-            while (!outputDone && binsList.size < maxFrames) {
+            var activeChannels = channels
+            var pcmFloat = false
+            var decoderEosSent = false
+            var idleLoops = 0
+            while (!outputDone && binsList.size < maxFrames && idleLoops < 400) {
+                var madeProgress = false
                 if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(10_000L)
+                    val inIdx = decoder.dequeueInputBuffer(0L)
                     if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        inBuf.clear()
-                        val sz = extractor.readSampleData(inBuf, 0)
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        val sz = if (inBuf != null) {
+                            inBuf.clear()
+                            runCatching { extractor.readSampleData(inBuf, 0) }.getOrDefault(-1)
+                        } else -1
                         if (sz < 0) {
                             decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
-                        } else {
+                            decoderEosSent = true
+                        } else if (inBuf != null && sz > 0 && sz <= inBuf.capacity()) {
                             decoder.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime.coerceAtLeast(0L), 0)
-                            extractor.advance()
+                            if (!extractor.advance()) {
+                                inputDone = true
+                            }
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                            if (!extractor.advance()) {
+                                inputDone = true
+                            }
                         }
+                        madeProgress = true
                     }
                 }
 
-                val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
-                if (outIdx >= 0) {
-                    val outBuf = decoder.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0) {
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val totalShorts = shortBuf.remaining()
-                        var i = 0
-                        while (i + channels <= totalShorts) {
-                            var mono = 0f
-                            for (c in 0 until channels) {
-                                mono += shortBuf.get(i + c) / 32768f
-                            }
-                            mono /= channels
-                            i += channels
-                            sampleCountTotal++
+                val outIdx = decoder.dequeueOutputBuffer(info, if (madeProgress) 0L else 2_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val df = decoder.outputFormat
+                        if (df.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            activeChannels = df.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                        }
+                        if (df.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmFloat = df.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+                        }
+                        madeProgress = true
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = decoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            if (pcmFloat) {
+                                val floatBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                                val totalFloats = floatBuf.remaining()
+                                var i = 0
+                                while (i + activeChannels <= totalFloats) {
+                                    var mono = 0f
+                                    for (c in 0 until activeChannels) {
+                                        mono += floatBuf.get(i + c).coerceIn(-1f, 1f)
+                                    }
+                                    mono /= activeChannels
+                                    i += activeChannels
+                                    sampleCountTotal++
 
-                            windowBuf[winFill++] = mono
-                            if (winFill >= fftSize) {
-                                processWindowFrame()
-                                val remain = fftSize - hopSamples
-                                if (remain > 0) {
-                                    System.arraycopy(windowBuf, hopSamples, windowBuf, 0, remain)
+                                    windowBuf[winFill++] = mono
+                                    if (winFill >= fftSize) {
+                                        processWindowFrame()
+                                        val remain = fftSize - hopSamples
+                                        if (remain > 0) {
+                                            System.arraycopy(windowBuf, hopSamples, windowBuf, 0, remain)
+                                        }
+                                        winFill = remain.coerceAtLeast(0)
+                                    }
                                 }
-                                winFill = remain.coerceAtLeast(0)
+                            } else {
+                                val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                val totalShorts = shortBuf.remaining()
+                                var i = 0
+                                while (i + activeChannels <= totalShorts) {
+                                    var mono = 0f
+                                    for (c in 0 until activeChannels) {
+                                        mono += shortBuf.get(i + c) / 32768f
+                                    }
+                                    mono /= activeChannels
+                                    i += activeChannels
+                                    sampleCountTotal++
+
+                                    windowBuf[winFill++] = mono
+                                    if (winFill >= fftSize) {
+                                        processWindowFrame()
+                                        val remain = fftSize - hopSamples
+                                        if (remain > 0) {
+                                            System.arraycopy(windowBuf, hopSamples, windowBuf, 0, remain)
+                                        }
+                                        winFill = remain.coerceAtLeast(0)
+                                    }
+                                }
                             }
                         }
+                        decoder.releaseOutputBuffer(outIdx, false)
+                        madeProgress = true
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            outputDone = true
+                        }
                     }
-                    decoder.releaseOutputBuffer(outIdx, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                        outputDone = true
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && inputDone -> {
+                        if (!decoderEosSent) {
+                            val eosIn = decoder.dequeueInputBuffer(0L)
+                            if (eosIn >= 0) {
+                                decoder.queueInputBuffer(eosIn, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                decoderEosSent = true
+                            }
+                        }
+                        idleLoops++
                     }
-                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && inputDone) {
-                    break
                 }
+                if (madeProgress) idleLoops = 0 else idleLoops++
             }
 
             val fc = binsList.size

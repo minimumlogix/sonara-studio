@@ -34,6 +34,8 @@ class BackgroundExportCache(
 ) {
     private val staticClipBitmaps = mutableMapOf<String, Bitmap>()
     private val videoRetrievers = mutableMapOf<String, MediaMetadataRetriever>()
+    private val videoDurationsMs = mutableMapOf<String, Long>()
+    private val failedVideoUris = mutableSetOf<String>()
     private val videoLastKey = mutableMapOf<String, Long>()
     private val videoLastFrame = mutableMapOf<String, Bitmap>()
     private val colorFilter: ColorMatrixColorFilter? = buildGradeColorFilter(project)
@@ -141,6 +143,9 @@ class BackgroundExportCache(
                     targetWidth = width.toFloat(),
                     targetHeight = height.toFloat(),
                     alphaInt = alpha,
+                    centerCrop = true,
+                    colorFilter = colorFilter,
+                    preferDeterministic = true,
                 )
                 canvas.restore()
                 drawn
@@ -178,30 +183,56 @@ class BackgroundExportCache(
     }
 
     private fun drawVideoFrame(canvas: Canvas, clip: BackgroundClip, localMs: Long, alpha: Int): Boolean {
+        if (clip.uri in failedVideoUris) return false
         val bucketMs = (localMs / 100L) * 100L // ~10fps sync bucket for fast, crisp export frames
         val existing = videoLastFrame[clip.uri]
         val bmp = if (existing != null && !existing.isRecycled && videoLastKey[clip.uri] == bucketMs) {
             existing
         } else {
-            val retriever = videoRetrievers.getOrPut(clip.uri) {
-                MediaMetadataRetriever().also { r ->
-                    runCatching { r.setDataSource(context, Uri.parse(clip.uri)) }
-                        .onFailure { Log.w("BgExportCache", "Failed to open video clip ${clip.uri}", it) }
+            val retriever = videoRetrievers[clip.uri] ?: run {
+                val created = runCatching {
+                    MediaMetadataRetriever().also { r ->
+                        val parsed = Uri.parse(clip.uri)
+                        if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+                            r.setDataSource(parsed.path!!)
+                        } else {
+                            r.setDataSource(context, parsed)
+                        }
+                    }
+                }.onFailure {
+                    Log.w("BgExportCache", "Failed to open video clip ${clip.uri}", it)
+                }.getOrNull()
+                if (created == null) {
+                    failedVideoUris.add(clip.uri)
+                    return false
                 }
+                videoRetrievers[clip.uri] = created
+                val probedDur = runCatching {
+                    created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                }.getOrNull()?.takeIf { it > 0L } ?: clip.durationMs.coerceAtLeast(1_000L)
+                videoDurationsMs[clip.uri] = probedDur
+                created
             }
-            val durMs = runCatching {
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-            }.getOrNull()?.takeIf { it > 0L } ?: clip.durationMs.coerceAtLeast(1_000L)
-            val safeUs = ((localMs % durMs) * 1_000L).coerceAtLeast(0L)
-            val frame = runCatching {
-                retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val durMs = videoDurationsMs[clip.uri] ?: clip.durationMs.coerceAtLeast(1_000L)
+            val safeUs = ((localMs.coerceAtLeast(0L) % durMs) * 1_000L).coerceAtLeast(0L)
+            val rawFrame = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        safeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        width.coerceAtLeast(64),
+                        height.coerceAtLeast(64),
+                    )
+                } else {
+                    retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
             }.getOrNull()
-            if (frame != null) {
+            if (rawFrame != null) {
                 val graded = if (project.media.backgroundBlur > 0.04f) {
-                    val b = blurFn(frame, project.media.backgroundBlur)
-                    if (b != frame && !frame.isRecycled) frame.recycle()
+                    val b = blurFn(rawFrame, project.media.backgroundBlur)
+                    if (b != rawFrame && !rawFrame.isRecycled) rawFrame.recycle()
                     b
-                } else frame
+                } else rawFrame
                 videoLastFrame.put(clip.uri, graded)?.let { old ->
                     if (old != graded && !old.isRecycled) old.recycle()
                 }
@@ -231,6 +262,8 @@ class BackgroundExportCache(
         videoLastFrame.values.forEach { if (!it.isRecycled) it.recycle() }
         videoLastFrame.clear()
         videoLastKey.clear()
+        videoDurationsMs.clear()
+        failedVideoUris.clear()
         videoRetrievers.values.forEach { runCatching { it.release() } }
         videoRetrievers.clear()
     }

@@ -46,42 +46,64 @@ object GifFrameHelper {
         targetWidth: Float,
         targetHeight: Float,
         alphaInt: Int,
+        centerCrop: Boolean = false,
+        colorFilter: android.graphics.ColorFilter? = null,
+        preferDeterministic: Boolean = false,
     ): Boolean {
         val isGif = uriString.lowercase().endsWith(".gif")
-        if (isGif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val anim = loadAnimatedDrawable(context, uriString)
-            if (anim != null) {
-                val w = targetWidth.toInt().coerceAtLeast(1)
-                val h = targetHeight.toInt().coerceAtLeast(1)
-                anim.setBounds(-w / 2, -h / 2, w / 2, h / 2)
-                anim.alpha = alphaInt.coerceIn(0, 255)
-                anim.draw(canvas)
-                return true
-            }
-        }
         @Suppress("DEPRECATION")
-        if (isGif) {
+        if (isGif && (preferDeterministic || Build.VERSION.SDK_INT < Build.VERSION_CODES.P)) {
             val movie = loadMovie(context, uriString)
             if (movie != null && movie.width() > 0 && movie.height() > 0) {
                 val duration = movie.duration().takeIf { it > 0 } ?: 1000
-                movie.setTime((timeMs % duration).toInt())
-                val scale = minOf(targetWidth / movie.width(), targetHeight / movie.height())
+                movie.setTime((timeMs.coerceAtLeast(0L) % duration).toInt())
+                val scale = if (centerCrop) {
+                    maxOf(targetWidth / movie.width(), targetHeight / movie.height())
+                } else {
+                    minOf(targetWidth / movie.width(), targetHeight / movie.height())
+                }
                 canvas.save()
+                if (centerCrop) {
+                    canvas.clipRect(-targetWidth / 2f, -targetHeight / 2f, targetWidth / 2f, targetHeight / 2f)
+                }
                 canvas.scale(scale, scale)
                 movie.draw(canvas, -movie.width() / 2f, -movie.height() / 2f)
                 canvas.restore()
                 return true
             }
         }
-        val bmp = decodeStaticOrFirstFrame(context, uriString) ?: return false
-        val scale = minOf(targetWidth / bmp.width.coerceAtLeast(1), targetHeight / bmp.height.coerceAtLeast(1))
+        if (isGif && !preferDeterministic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val anim = loadAnimatedDrawable(context, uriString)
+            if (anim != null) {
+                val w = targetWidth.toInt().coerceAtLeast(1)
+                val h = targetHeight.toInt().coerceAtLeast(1)
+                anim.setBounds(-w / 2, -h / 2, w / 2, h / 2)
+                anim.alpha = alphaInt.coerceIn(0, 255)
+                anim.colorFilter = colorFilter
+                anim.draw(canvas)
+                return true
+            }
+        }
+        val maxDim = maxOf(targetWidth, targetHeight).toInt().coerceIn(360, 1440)
+        val bmp = decodeStaticOrFirstFrame(context, uriString, maxDim = maxDim) ?: return false
+        val scale = if (centerCrop) {
+            maxOf(targetWidth / bmp.width.coerceAtLeast(1), targetHeight / bmp.height.coerceAtLeast(1))
+        } else {
+            minOf(targetWidth / bmp.width.coerceAtLeast(1), targetHeight / bmp.height.coerceAtLeast(1))
+        }
         val drawW = bmp.width * scale
         val drawH = bmp.height * scale
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
             alpha = alphaInt.coerceIn(0, 255)
+            this.colorFilter = colorFilter
         }
         val dst = android.graphics.RectF(-drawW / 2f, -drawH / 2f, drawW / 2f, drawH / 2f)
+        canvas.save()
+        if (centerCrop) {
+            canvas.clipRect(-targetWidth / 2f, -targetHeight / 2f, targetWidth / 2f, targetHeight / 2f)
+        }
         canvas.drawBitmap(bmp, null, dst, paint)
+        canvas.restore()
         return true
     }
 
