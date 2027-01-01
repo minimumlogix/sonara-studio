@@ -58,6 +58,7 @@ import com.example.model.ExportConfig
 import com.example.model.ExportFormat
 import com.example.model.ExportProgressState
 import com.example.model.ExportResolution
+import com.example.model.RenderQualityPreset
 import com.example.model.formatTimecode
 import com.example.ui.components.PrecisionSlider
 import com.example.ui.components.SectionHeader
@@ -221,14 +222,50 @@ fun ExportModalSheet(
             }
 
             if (isVideo) {
+                SectionHeader(title = "Render Quality Preset")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RenderQualityPreset.entries.forEach { preset ->
+                        val targetRes = when (preset.defaultShortSide) {
+                            720 -> ExportResolution.RES_720P
+                            1080 -> ExportResolution.RES_1080P
+                            else -> config.resolution
+                        }
+                        SelectablePill(
+                            label = preset.label,
+                            selected = config.qualityPreset == preset,
+                            accent = if (preset == RenderQualityPreset.STUDIO_MASTER) SonoraColors.AccentReactive else SonoraColors.AccentPrimary,
+                            onClick = {
+                                onConfigChange(
+                                    config.copy(
+                                        qualityPreset = preset,
+                                        resolution = targetRes,
+                                        fps = preset.defaultFps,
+                                        bitrateMbps = preset.defaultBitrateMbps,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTag = "export_preset_${preset.name.lowercase()}",
+                        )
+                    }
+                }
+                Text(
+                    text = config.qualityPreset.subtitle,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 10.sp,
+                    color = SonoraColors.TextMuted,
+                )
+
                 SectionHeader(title = "Frame Rate & Codec")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(24, 30).forEach { fps ->
+                    listOf(24, 30, 60).forEach { fps ->
                         SelectablePill(
                             label = "$fps FPS",
                             selected = config.fps == fps,
+                            accent = if (fps == 60) SonoraColors.AccentReactive else SonoraColors.AccentPrimary,
                             onClick = { onConfigChange(config.copy(fps = fps)) },
                             modifier = Modifier.weight(1f),
+                            testTag = "export_fps_$fps",
                         )
                     }
                 }
@@ -352,7 +389,23 @@ fun ExportModalSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Hardware GPU Surface", fontSize = 13.sp, color = SonoraColors.TextPrimary)
+                        Text("Zero-copy EGL H.264/HEVC (auto CPU fallback)", fontSize = 10.sp, color = SonoraColors.TextMuted)
+                    }
+                    Switch(
+                        checked = config.preferGpuSurface,
+                        onCheckedChange = { onConfigChange(config.copy(preferGpuSurface = it)) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = SonoraColors.AccentReactive),
+                        modifier = Modifier.testTag("export_gpu_surface_switch"),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Keep Rendering in Background", fontSize = 13.sp, color = SonoraColors.TextPrimary)
                         Text("Runs as a foreground service with live notification", fontSize = 10.sp, color = SonoraColors.TextMuted)
                     }
@@ -590,8 +643,8 @@ fun SettingsDialog(
                     Icon(Icons.Outlined.Shield, null, tint = SonoraColors.StatusOffline)
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
-                        Text("100% Offline & Privacy-First", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonoraColors.TextPrimary)
-                        Text("Zero INTERNET permission · Zero telemetry · Zero cloud calls", fontSize = 10.sp, color = SonoraColors.TextSecondary)
+                        Text("Local-First Studio", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonoraColors.TextPrimary)
+                        Text("Projects & renders stay on-device; GIF search uses network", fontSize = 10.sp, color = SonoraColors.TextSecondary)
                     }
                 }
 

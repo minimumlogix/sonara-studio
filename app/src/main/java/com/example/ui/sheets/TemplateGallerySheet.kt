@@ -113,7 +113,7 @@ fun TemplateGallerySheet(
                         color = SonoraColors.TextPrimary,
                     )
                     Text(
-                        text = "${filtered.size} offline presets · .sntpl / .sonora",
+                        text = "${filtered.size} saved presets · .sntpl / .sonora",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 10.sp,
                         color = SonoraColors.TextMuted,

@@ -92,111 +92,20 @@ fun MediaToolSheet(
     onPickBackgroundPhoto: () -> Unit,
     onPickCoverPhoto: () -> Unit,
 ) {
-    val isInspection = LocalInspectionMode.current
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Button(
-                onClick = onPickBackgroundPhoto,
-                colors = ButtonDefaults.buttonColors(containerColor = SonoraColors.BgElevatedHigh),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.Outlined.PhotoLibrary, null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Import BG", fontSize = 12.sp)
-            }
-            OutlinedButton(
-                onClick = onPickCoverPhoto,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("Import Cover", fontSize = 12.sp, color = SonoraColors.TextPrimary)
-            }
-        }
+        SectionHeader(title = "Background Layer")
+        BackgroundTimelineEditor(
+            project = project,
+            onUpdate = onUpdate,
+            onAddBackgroundMedia = onPickBackgroundPhoto,
+        )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = if (project.media.backgroundHidden) "Background (Hidden)" else "Show Background",
-                fontSize = 13.sp,
-                color = if (project.media.backgroundHidden) SonoraColors.StatusWarning else SonoraColors.TextPrimary,
-            )
-            Switch(
-                checked = !project.media.backgroundHidden,
-                onCheckedChange = { visible ->
-                    onUpdate(project.copy(media = project.media.copy(backgroundHidden = !visible)))
-                },
-                colors = SwitchDefaults.colors(checkedTrackColor = SonoraColors.AccentPrimary),
-            )
-        }
-
-        SectionHeader(title = "Offline Library")
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(BundledAsset.entries) { asset ->
-                val selected = !project.media.backgroundHidden &&
-                    project.media.customBackgroundUri == null &&
-                    project.media.backgroundAssetId == asset.id
-                val res = AssetMapper.drawableResFor(asset.id)
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .width(86.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SonoraColors.BgSurface)
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) SonoraColors.AccentPrimary else SonoraColors.BorderHairline,
-                            shape = RoundedCornerShape(10.dp),
-                        )
-                        .clickable {
-                            onUpdate(
-                                project.copy(
-                                    media = project.media.copy(
-                                        backgroundAssetId = asset.id,
-                                        customBackgroundUri = null,
-                                        backgroundHidden = false,
-                                    ),
-                                ),
-                            )
-                        }
-                        .padding(4.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(SonoraColors.BgCanvas),
-                    ) {
-                        if (res != 0) {
-                            val previewPainter = if (isInspection) painterResource(res) else null
-                            AsyncImage(
-                                model = res,
-                                contentDescription = asset.label,
-                                placeholder = previewPainter,
-                                error = previewPainter,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().height(50.dp),
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = asset.label,
-                        fontSize = 10.sp,
-                        color = if (selected) SonoraColors.TextPrimary else SonoraColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        SectionHeader(title = "Album Art (Cover)")
+        CoverAlbumArtEditor(
+            project = project,
+            onUpdate = onUpdate,
+            onPickCoverPhoto = onPickCoverPhoto,
+        )
 
         PrecisionSlider(
             label = "Background Blur",

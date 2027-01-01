@@ -35,10 +35,12 @@ import com.example.audio.AudioDspProcessor
 import com.example.audio.AudioSpectrumCache
 import com.example.audio.FftSnapshot
 import com.example.audio.SpectrumTimeline
+import com.example.audio.WordSyncAligner
 import com.example.data.AssetMapper
 import com.example.model.AspectRatioPreset
 import com.example.model.AudioSettings
 import com.example.model.DEFAULT_NIGHT_RADIO_URI
+import com.example.model.BackgroundTimelineEvaluator
 import com.example.model.ExportConfig
 import com.example.model.ExportFormat
 import com.example.model.KeyframeEvaluator
@@ -49,10 +51,17 @@ import com.example.model.ModTarget
 import com.example.model.ParticleType
 import com.example.model.ProgressBarStyle
 import com.example.model.SonoraProject
+import com.example.model.StickerKind
 import com.example.model.TurntableStyle
 import com.example.model.formatTimecode
+import com.example.ui.canvas.GifFrameHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -250,7 +259,7 @@ class ExportRenderer(private val context: Context) {
                         val (outW, outH) = computeDimensions(ratio, requestedShort)
                         val fileName = "${safeName}_${ratio.label.replace(':', 'x')}_$stamp.mp4"
                         val tempFile = File(context.cacheDir, fileName)
-                        encodeVideoWithAudioMp4(
+                        val backendTag = encodeVideoWithAudioMp4(
                             project = project,
                             ratio = ratio,
                             width = outW,
@@ -261,7 +270,7 @@ class ExportRenderer(private val context: Context) {
                             timeline = timeline,
                             audioFile = if (hasAudio) sharedAudioFile else null,
                             outputFile = tempFile,
-                        ) { rp, fps, speed, eta ->
+                        ) { rp, fps, speed, eta, labelTag ->
                             val base = 0.10f
                             val span = 0.88f
                             val totalP = base + span * ((ratioIdx + rp) / ratios.size.toFloat())
@@ -269,13 +278,14 @@ class ExportRenderer(private val context: Context) {
                                 ExportCallbackUpdate(
                                     progress = totalP.coerceIn(0f, 0.98f),
                                     ratioLabel = ratio.label,
-                                    formatLabel = config.codec.label,
+                                    formatLabel = "${config.codec.label} · $labelTag",
                                     fps = fps,
                                     speedMultiplier = speed,
                                     etaSeconds = eta,
                                 ),
                             )
                         }
+                        Log.i(TAG, "Finished ${ratio.label} export via $backendTag pipeline")
                         onProgress(
                             ExportCallbackUpdate(
                                 progress = 0.99f,
@@ -354,7 +364,10 @@ class ExportRenderer(private val context: Context) {
 
     private data class LoadedAssets(
         val bgBitmap: Bitmap?,
+        val gradedBgBitmap: Bitmap?,
+        val vignetteBitmap: Bitmap?,
         val coverBitmap: Bitmap?,
+        val bgExportCache: BackgroundExportCache?,
         val particles: List<FloatArray>,
         val interTypeface: Typeface,
         val spaceGroteskTypeface: Typeface,
@@ -369,9 +382,25 @@ class ExportRenderer(private val context: Context) {
         }
 
         fun recycle() {
+            if (gradedBgBitmap != null && gradedBgBitmap != bgBitmap) gradedBgBitmap.recycle()
             bgBitmap?.recycle()
+            vignetteBitmap?.recycle()
             coverBitmap?.recycle()
+            bgExportCache?.release()
         }
+    }
+
+    /** Pre-allocated scratch Paint/RectF objects reused across every exported frame. */
+    private class FrameRenderScratch {
+        val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val genericPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val lyricBasePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val lyricSweepPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val rectF = RectF()
+        val path = Path()
     }
 
     private fun loadLoadedAssets(project: SonoraProject, width: Int, height: Int): LoadedAssets {
@@ -415,7 +444,68 @@ class ExportRenderer(private val context: Context) {
         val playfair = runCatching { ResourcesCompat.getFont(context, R.font.playfair_display) }.getOrNull() ?: Typeface.SERIF
         val mono = runCatching { ResourcesCompat.getFont(context, R.font.jetbrains_mono) }.getOrNull() ?: Typeface.MONOSPACE
 
-        return LoadedAssets(bgBmp, coverBmp, seeds, inter, space, playfair, mono)
+        // StaticFrameCache: pre-bake color-graded background & static vignette once per export!
+        val gradedBg = if (bgBmp != null && !project.media.backgroundHidden) {
+            bakeGradedBackground(bgBmp, project)
+        } else null
+        val vignetteBmp = if (project.fx.vignette > 0.02f) {
+            bakeStaticVignette(width, height, project.fx.vignette)
+        } else null
+
+        val bgExportCache = if (!project.media.backgroundHidden && project.media.backgroundClips.isNotEmpty()) {
+            BackgroundExportCache(
+                context = context,
+                width = width,
+                height = height,
+                project = project,
+                loadAssetBitmap = { customUri, assetId, w, h ->
+                    loadBitmapFromProjectSource(customUri, assetId, w, h, centerCrop = true)
+                },
+                blurFn = { bmp, blur -> applySoftBlur(bmp, blur) },
+            )
+        } else null
+
+        return LoadedAssets(bgBmp, gradedBg, vignetteBmp, coverBmp, bgExportCache, seeds, inter, space, playfair, mono)
+    }
+
+    private fun bakeGradedBackground(src: Bitmap, project: SonoraProject): Bitmap {
+        val gradeContrast = (project.fx.contrast * project.fx.lutPreset.contrast).coerceIn(0.4f, 2.2f)
+        val gradeSat = (project.fx.saturation * project.fx.lutPreset.saturation).coerceIn(0f, 2.5f)
+        val gradeBrightness = (project.fx.exposure * 72f).coerceIn(-96f, 96f)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.FILTER_BITMAP_FLAG)
+        if (abs(gradeContrast - 1f) > 0.02f || abs(gradeSat - 1f) > 0.02f || abs(gradeBrightness) > 1f) {
+            val satMatrix = ColorMatrix().apply { setSaturation(gradeSat) }
+            val t = 128f * (1f - gradeContrast) + gradeBrightness
+            val contrastMatrix = ColorMatrix(
+                floatArrayOf(
+                    gradeContrast, 0f, 0f, 0f, t,
+                    0f, gradeContrast, 0f, 0f, t,
+                    0f, 0f, gradeContrast, 0f, t,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            )
+            satMatrix.postConcat(contrastMatrix)
+            p.colorFilter = ColorMatrixColorFilter(satMatrix)
+        }
+        c.drawBitmap(src, 0f, 0f, p)
+        return out
+    }
+
+    private fun bakeStaticVignette(width: Int, height: Int, vignetteStrength: Float): Bitmap {
+        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint().apply {
+            shader = RadialGradient(
+                width * 0.5f, height * 0.5f, maxOf(width, height).toFloat() * 0.68f,
+                Color.TRANSPARENT,
+                Color.argb((vignetteStrength * 0.82f * 255).toInt().coerceIn(0, 220), 0, 0, 0),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+        return out
     }
 
     /** Fast multi-pass downscale/upscale blur that matches Compose Modifier.blur without RenderScript. */
@@ -537,6 +627,7 @@ class ExportRenderer(private val context: Context) {
         timeSec: Float,
         fft: FftSnapshot,
         assets: LoadedAssets,
+        scratch: FrameRenderScratch = FrameRenderScratch(),
     ) {
         val fw = w.toFloat()
         val fh = h.toFloat()
@@ -572,38 +663,33 @@ class ExportRenderer(private val context: Context) {
             canvas.scale(kf.scale, kf.scale, cx, cy)
         }
 
-        // 1. Background (with Beat Zoom, Ken Burns scaling & ColorMatrix grade)
+        // 1. Background (multi-clip video/GIF/slideshow with loop transitions OR pre-baked static graded bitmap)
         canvas.drawColor(Color.rgb(9, 10, 12))
-        if (assets.bgBitmap != null && !project.media.backgroundHidden) {
-            val gradeContrast = (project.fx.contrast * project.fx.lutPreset.contrast).coerceIn(0.4f, 2.2f)
-            val gradeSat = (project.fx.saturation * project.fx.lutPreset.saturation).coerceIn(0f, 2.5f)
-            val gradeBrightness = (project.fx.exposure * 72f).coerceIn(-96f, 96f)
-            val bgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-            if (abs(gradeContrast - 1f) > 0.02f || abs(gradeSat - 1f) > 0.02f || abs(gradeBrightness) > 1f) {
-                val satMatrix = ColorMatrix().apply { setSaturation(gradeSat) }
-                val t = 128f * (1f - gradeContrast) + gradeBrightness
-                val contrastMatrix = ColorMatrix(
-                    floatArrayOf(
-                        gradeContrast, 0f, 0f, 0f, t,
-                        0f, gradeContrast, 0f, 0f, t,
-                        0f, 0f, gradeContrast, 0f, t,
-                        0f, 0f, 0f, 1f, 0f,
-                    ),
-                )
-                satMatrix.postConcat(contrastMatrix)
-                bgPaint.colorFilter = ColorMatrixColorFilter(satMatrix)
-            }
+        val bgState = if (!project.media.backgroundHidden && assets.bgExportCache?.hasCustomMultiMedia() == true) {
+            BackgroundTimelineEvaluator.evaluate(project.media, timeMs, project.audio.durationMs)
+        } else null
+        val drewDynamicBg = if (bgState != null) {
+            assets.bgExportCache?.drawBackgroundFrame(canvas, bgState, beatZoomScale, cx, cy) == true
+        } else false
+
+        val cachedBg = assets.gradedBgBitmap ?: assets.bgBitmap
+        if (drewDynamicBg) {
+            val dimAlpha = (project.media.backgroundDim.coerceIn(0f, 0.85f) * 255).toInt().coerceIn(0, 225)
+            if (dimAlpha > 0) canvas.drawColor(Color.argb(dimAlpha, 9, 10, 12))
+        } else if (cachedBg != null && !project.media.backgroundHidden) {
+            scratch.bitmapPaint.colorFilter = null
+            scratch.bitmapPaint.alpha = 255
             canvas.save()
             canvas.scale(beatZoomScale, beatZoomScale, cx, cy)
-            canvas.drawBitmap(assets.bgBitmap, 0f, 0f, bgPaint)
+            canvas.drawBitmap(cachedBg, 0f, 0f, scratch.bitmapPaint)
             canvas.restore()
             val dimAlpha = (project.media.backgroundDim.coerceIn(0f, 0.85f) * 255).toInt().coerceIn(0, 225)
-            canvas.drawColor(Color.argb(dimAlpha, 9, 10, 12))
+            if (dimAlpha > 0) canvas.drawColor(Color.argb(dimAlpha, 9, 10, 12))
         } else if (!project.media.backgroundHidden) {
-            val p = Paint().apply {
-                shader = RadialGradient(cx, cy, maxOf(fw, fh) * 0.65f, Color.rgb(27, 25, 48), Color.rgb(9, 10, 12), Shader.TileMode.CLAMP)
-            }
+            val p = scratch.genericPaint
+            p.shader = RadialGradient(cx, cy, maxOf(fw, fh) * 0.65f, Color.rgb(27, 25, 48), Color.rgb(9, 10, 12), Shader.TileMode.CLAMP)
             canvas.drawRect(0f, 0f, fw, fh, p)
+            p.shader = null
         }
 
         // LUT & Temperature Tint Overlays
@@ -784,7 +870,22 @@ class ExportRenderer(private val context: Context) {
                     textAlign = Paint.Align.CENTER
                     textSize = 8f * uiScale
                 }
-                canvas.drawText(project.widgets.trackTitle.uppercase().take(20), tx, body.top + 18f * uiScale, labelP)
+                val coverBmp = assets.coverBitmap
+                if (coverBmp != null) {
+                    val thumbSize = 16f * uiScale
+                    val thumbLeft = body.left + 10f * uiScale
+                    val thumbTop = body.top + 7f * uiScale
+                    val thumbRect = RectF(thumbLeft, thumbTop, thumbLeft + thumbSize, thumbTop + thumbSize)
+                    val clipP = Path().apply { addRoundRect(thumbRect, 3.5f * uiScale, 3.5f * uiScale, Path.Direction.CW) }
+                    canvas.save()
+                    canvas.clipPath(clipP)
+                    canvas.drawBitmap(coverBmp, null, thumbRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                    canvas.restore()
+                    labelP.textAlign = Paint.Align.LEFT
+                    canvas.drawText(project.widgets.trackTitle.uppercase().take(18), thumbRect.right + 6f * uiScale, body.top + 18f * uiScale, labelP)
+                } else {
+                    canvas.drawText(project.widgets.trackTitle.uppercase().take(20), tx, body.top + 18f * uiScale, labelP)
+                }
                 val win = RectF(body.left + 10f * uiScale, body.top + 28f * uiScale, body.right - 10f * uiScale, body.bottom - 24f * uiScale)
                 canvas.drawRoundRect(win, 6f * uiScale, 6f * uiScale, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(10, 11, 14) })
                 val spokeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -884,19 +985,21 @@ class ExportRenderer(private val context: Context) {
             } else 0f
 
             val baseColor = project.lyrics.textColorHex.toInt()
-            val textColor = if (project.lyrics.animation == LyricAnimationStyle.KARAOKE && lineProgress > 0.08f) {
-                lerpArgb(baseColor, project.lyrics.highlightColorHex.toInt(), (lineProgress * 1.2f).coerceIn(0f, 1f))
-            } else baseColor
+            val hlColor = project.lyrics.highlightColorHex.toInt()
+            val useWordKaraoke = project.lyrics.animation == LyricAnimationStyle.KARAOKE && project.lyrics.wordLevelKaraoke
 
             val lx = cx + project.lyrics.offsetX * fw
             val ly = cy + project.lyrics.offsetY * fh + slideY
             val fontSizePx = (project.lyrics.fontSizeSp * 0.62f * uiScale).coerceAtLeast(12f)
-            val lyricPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val lyricTypeface = Typeface.create(assets.typefaceFor(project.lyrics.font), Typeface.BOLD)
+            val lyricPaint = scratch.lyricBasePaint.apply {
+                reset()
+                isAntiAlias = true
                 color = Color.argb(
-                    (Color.alpha(textColor) * animAlpha).toInt().coerceIn(0, 255),
-                    Color.red(textColor), Color.green(textColor), Color.blue(textColor),
+                    (Color.alpha(baseColor) * animAlpha).toInt().coerceIn(0, 255),
+                    Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor),
                 )
-                typeface = Typeface.create(assets.typefaceFor(project.lyrics.font), Typeface.BOLD)
+                typeface = lyricTypeface
                 textAlign = Paint.Align.CENTER
                 textSize = fontSizePx
                 letterSpacing = (project.lyrics.letterSpacing / 16f).coerceIn(-0.08f, 0.35f)
@@ -914,15 +1017,194 @@ class ExportRenderer(private val context: Context) {
                 val padY = 6f * uiScale
                 val top = blockTop - fontSizePx - padY * 0.35f
                 val bot = blockTop + (wrappedLines.size - 1) * lineHeight + padY * 1.4f
-                canvas.drawRoundRect(
-                    RectF(lx - widest * 0.5f - padX, top, lx + widest * 0.5f + padX, bot),
-                    10f * uiScale, 10f * uiScale,
-                    Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb((142 * animAlpha).toInt(), 0, 0, 0) },
+                scratch.genericPaint.shader = null
+                scratch.genericPaint.color = Color.argb((142 * animAlpha).toInt(), 0, 0, 0)
+                scratch.rectF.set(lx - widest * 0.5f - padX, top, lx + widest * 0.5f + padX, bot)
+                canvas.drawRoundRect(scratch.rectF, 10f * uiScale, 10f * uiScale, scratch.genericPaint)
+            }
+
+            if (useWordKaraoke) {
+                val (timedWords, activeWordIdx) = WordSyncAligner.resolveWordSweep(current, nextTime, timeMs)
+                val wordLines = if (wrappedLines.size == 2) {
+                    val firstLineWordCount = wrappedLines[0].split(' ').count { it.isNotBlank() }.coerceIn(1, timedWords.size)
+                    listOf(
+                        timedWords.subList(0, firstLineWordCount),
+                        timedWords.subList(firstLineWordCount, timedWords.size),
+                    )
+                } else {
+                    listOf(timedWords)
+                }
+                val spaceW = lyricPaint.measureText(" ")
+                val sweepPaint = scratch.lyricSweepPaint.apply {
+                    reset()
+                    isAntiAlias = true
+                    typeface = lyricTypeface
+                    textAlign = Paint.Align.LEFT
+                    textSize = fontSizePx
+                    letterSpacing = lyricPaint.letterSpacing
+                    if (project.lyrics.dropShadow) {
+                        setShadowLayer(8f * uiScale, 0f, 2f * uiScale, Color.argb((215 * animAlpha).toInt(), 0, 0, 0))
+                    }
+                }
+                val dimBase = Color.argb(
+                    (Color.alpha(baseColor) * 0.72f * animAlpha).toInt().coerceIn(0, 255),
+                    Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor),
+                )
+                val solidHl = Color.argb(
+                    (Color.alpha(hlColor) * animAlpha).toInt().coerceIn(0, 255),
+                    Color.red(hlColor), Color.green(hlColor), Color.blue(hlColor),
+                )
+
+                var globalWordCursor = 0
+                wordLines.forEachIndexed { rowIdx, rowWords ->
+                    val baselineY = blockTop + rowIdx * lineHeight
+                    val widths = rowWords.map { sweepPaint.measureText(it.text) }
+                    val totalW = widths.sum() + spaceW * (rowWords.size - 1).coerceAtLeast(0)
+                    var cursorX = lx - totalW * 0.5f
+                    rowWords.forEachIndexed { localIdx, lw ->
+                        val wPx = widths[localIdx].coerceAtLeast(1f)
+                        val gIdx = globalWordCursor + localIdx
+                        when {
+                            gIdx < activeWordIdx -> {
+                                sweepPaint.shader = null
+                                sweepPaint.color = solidHl
+                                canvas.drawText(lw.text, cursorX, baselineY, sweepPaint)
+                            }
+                            gIdx == activeWordIdx -> {
+                                val span = (lw.endMs - lw.startMs).coerceAtLeast(80L)
+                                val frac = ((timeMs - lw.startMs).toFloat() / span).coerceIn(0f, 1f)
+                                val splitX = cursorX + wPx * frac
+                                val feather = (4f * uiScale).coerceAtLeast(2f)
+                                sweepPaint.shader = LinearGradient(
+                                    splitX - feather, 0f, splitX + feather, 0f,
+                                    solidHl, dimBase, Shader.TileMode.CLAMP,
+                                )
+                                canvas.save()
+                                val pop = 1f + 0.055f * sin(frac * PI.toFloat())
+                                canvas.scale(pop, pop, cursorX + wPx * 0.5f, baselineY - fontSizePx * 0.35f)
+                                canvas.drawText(lw.text, cursorX, baselineY, sweepPaint)
+                                canvas.restore()
+                                sweepPaint.shader = null
+                            }
+                            else -> {
+                                sweepPaint.shader = null
+                                sweepPaint.color = dimBase
+                                canvas.drawText(lw.text, cursorX, baselineY, sweepPaint)
+                            }
+                        }
+                        cursorX += wPx + spaceW
+                    }
+                    globalWordCursor += rowWords.size
+                }
+            } else {
+                val textColor = if (project.lyrics.animation == LyricAnimationStyle.KARAOKE && lineProgress > 0.08f) {
+                    lerpArgb(baseColor, hlColor, (lineProgress * 1.2f).coerceIn(0f, 1f))
+                } else baseColor
+                lyricPaint.color = Color.argb(
+                    (Color.alpha(textColor) * animAlpha).toInt().coerceIn(0, 255),
+                    Color.red(textColor), Color.green(textColor), Color.blue(textColor),
+                )
+                wrappedLines.forEachIndexed { i, ln ->
+                    canvas.drawText(ln, lx, blockTop + i * lineHeight, lyricPaint)
+                }
+            }
+        }
+
+        // 6b. Custom Text Overlays
+        project.textOverlays.forEach { overlay ->
+            val tx = cx + overlay.offsetX * fw
+            val ty = cy + overlay.offsetY * fh
+            val alphaInt = (overlay.opacity.coerceIn(0.05f, 1f) * 255).toInt()
+            val tColor = overlay.colorHex.toInt()
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = Typeface.create(
+                    assets.typefaceFor(overlay.font),
+                    if (overlay.bold) Typeface.BOLD else Typeface.NORMAL,
+                )
+                textSize = (overlay.fontSizeSp * 0.62f * uiScale).coerceAtLeast(10f)
+                textAlign = Paint.Align.CENTER
+                letterSpacing = (overlay.letterSpacing / 12f).coerceIn(-0.08f, 0.35f)
+                color = Color.argb(
+                    (Color.alpha(tColor) * overlay.opacity.coerceIn(0.05f, 1f)).toInt().coerceIn(0, 255),
+                    Color.red(tColor), Color.green(tColor), Color.blue(tColor),
+                )
+                if (overlay.shadow) {
+                    setShadowLayer(7f * uiScale, 0f, 2f * uiScale, Color.argb((190 * overlay.opacity).toInt().coerceIn(0, 255), 0, 0, 0))
+                }
+            }
+            val lines = overlay.text.ifBlank { "Text" }.split("\n")
+            val lh = paint.textSize * 1.24f
+            canvas.save()
+            canvas.translate(tx, ty)
+            canvas.rotate(overlay.rotationDeg)
+            val topBaseline = -(lines.size - 1) * lh * 0.5f + paint.textSize * 0.35f
+            if (overlay.bgPill) {
+                val maxW = lines.maxOfOrNull { paint.measureText(it) } ?: 0f
+                val padX = 12f * uiScale
+                val padY = 6f * uiScale
+                val bgCol = overlay.bgColorHex.toInt()
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(
+                        (Color.alpha(bgCol) * overlay.opacity.coerceIn(0.05f, 1f)).toInt().coerceIn(0, 255),
+                        Color.red(bgCol), Color.green(bgCol), Color.blue(bgCol),
+                    )
+                }
+                val topY = topBaseline - paint.textSize - padY * 0.3f
+                val botY = topBaseline + (lines.size - 1) * lh + padY * 1.3f
+                canvas.drawRoundRect(RectF(-maxW / 2f - padX, topY, maxW / 2f + padX, botY), 10f * uiScale, 10f * uiScale, bgPaint)
+            }
+            lines.forEachIndexed { idx, ln ->
+                canvas.drawText(ln, 0f, topBaseline + idx * lh, paint)
+            }
+            canvas.restore()
+            if (alphaInt < 0) Unit
+        }
+
+        // 6c. Emoji & GIF / Local Image Stickers
+        project.stickers.forEach { sticker ->
+            val sx = cx + sticker.offsetX * fw
+            val sy = cy + sticker.offsetY * fh
+            val alphaInt = (sticker.opacity.coerceIn(0.05f, 1f) * 255).toInt().coerceIn(0, 255)
+            val sizePx = min(fw, fh) * 0.16f * sticker.scale.coerceIn(0.3f, 2.8f)
+            canvas.save()
+            canvas.translate(sx, sy)
+            canvas.rotate(sticker.rotationDeg)
+            if (sticker.kind == StickerKind.EMOJI) {
+                val isWordBadge = sticker.value.length > 2 && sticker.value.all { it.isLetter() }
+                if (isWordBadge) {
+                    val badgeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        typeface = Typeface.create(assets.jetbrainsMonoTypeface, Typeface.BOLD)
+                        textSize = 12f * sticker.scale.coerceIn(0.4f, 2.5f) * uiScale
+                        textAlign = Paint.Align.CENTER
+                        color = Color.argb(alphaInt, 255, 255, 255)
+                    }
+                    val tw = badgeP.measureText(sticker.value)
+                    val bgP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb((alphaInt * 0.88f).toInt(), 124, 92, 255)
+                    }
+                    val h = badgeP.textSize * 1.5f
+                    canvas.drawRoundRect(RectF(-tw / 2f - 10f * uiScale, -h / 2f, tw / 2f + 10f * uiScale, h / 2f), 8f * uiScale, 8f * uiScale, bgP)
+                    canvas.drawText(sticker.value, 0f, badgeP.textSize * 0.35f, badgeP)
+                } else {
+                    val emojiP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        textSize = 34f * sticker.scale.coerceIn(0.35f, 2.6f) * uiScale
+                        textAlign = Paint.Align.CENTER
+                        alpha = alphaInt
+                    }
+                    canvas.drawText(sticker.value, 0f, emojiP.textSize * 0.34f, emojiP)
+                }
+            } else {
+                GifFrameHelper.drawStickerFrame(
+                    canvas = canvas,
+                    context = context,
+                    uriString = sticker.value,
+                    timeMs = timeMs,
+                    targetWidth = sizePx,
+                    targetHeight = sizePx,
+                    alphaInt = alphaInt,
                 )
             }
-            wrappedLines.forEachIndexed { i, ln ->
-                canvas.drawText(ln, lx, blockTop + i * lineHeight, lyricPaint)
-            }
+            canvas.restore()
         }
 
         // 7. Progress Bar (Circular Arc / Pill / Thin Line) & Timer (with remaining toggle)
@@ -970,17 +1252,21 @@ class ExportRenderer(private val context: Context) {
             canvas.drawText(rightText, fw - padH, ty, tPaint)
         }
 
-        // 8. Optics FX Overlays (Vignette, VHS Scanlines, Film Grain, Chromatic Aberration)
-        if (project.fx.vignette > 0.02f) {
-            val vPaint = Paint().apply {
-                shader = RadialGradient(
-                    cx, cy, maxOf(fw, fh) * 0.68f,
-                    Color.TRANSPARENT,
-                    Color.argb((project.fx.vignette * 0.82f * 255).toInt().coerceIn(0, 220), 0, 0, 0),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawRect(0f, 0f, fw, fh, vPaint)
+        // 8. Optics FX Overlays (Pre-baked static vignette + VHS Scanlines, Film Grain, Chromatic Aberration)
+        val cachedVignette = assets.vignetteBitmap
+        if (cachedVignette != null) {
+            scratch.bitmapPaint.colorFilter = null
+            scratch.bitmapPaint.alpha = 255
+            canvas.drawBitmap(cachedVignette, 0f, 0f, scratch.bitmapPaint)
+        } else if (project.fx.vignette > 0.02f) {
+            scratch.genericPaint.shader = RadialGradient(
+                cx, cy, maxOf(fw, fh) * 0.68f,
+                Color.TRANSPARENT,
+                Color.argb((project.fx.vignette * 0.82f * 255).toInt().coerceIn(0, 220), 0, 0, 0),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawRect(0f, 0f, fw, fh, scratch.genericPaint)
+            scratch.genericPaint.shader = null
         }
         if (project.fx.vhsScanlines > 0.02f) {
             val sPaint = Paint().apply {
@@ -1063,6 +1349,7 @@ class ExportRenderer(private val context: Context) {
         val height: Int,
         val colorFormat: Int,
         val mime: String,
+        val inputSurface: android.view.Surface? = null,
     )
 
     private suspend fun encodeVideoWithAudioMp4(
@@ -1076,10 +1363,40 @@ class ExportRenderer(private val context: Context) {
         timeline: SpectrumTimeline?,
         audioFile: File?,
         outputFile: File,
-        onFrameProgress: (Float, Float, Float, Int) -> Unit,
-    ) {
-        val fps = config.fps.coerceIn(24, 30)
+        onFrameProgress: (Float, Float, Float, Int, String) -> Unit,
+    ): String {
+        val fps = config.fps.coerceIn(24, 60)
         val totalFrames = (totalSec * fps).coerceAtLeast(fps)
+
+        if (config.preferGpuSurface) {
+            val gpuAttempt = try {
+                encodeWithGpuSurface(
+                    project = project,
+                    ratio = ratio,
+                    width = width,
+                    height = height,
+                    startOffsetMs = startOffsetMs,
+                    totalSec = totalSec,
+                    fps = fps,
+                    totalFrames = totalFrames,
+                    config = config,
+                    timeline = timeline,
+                    audioFile = audioFile,
+                    outputFile = outputFile,
+                    onFrameProgress = { p, cFps, spd, eta -> onFrameProgress(p, cFps, spd, eta, "GPU") },
+                )
+                true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "GPU Surface EGL export unavailable; falling back to parallel CPU YUV420", t)
+                if (outputFile.exists()) runCatching { outputFile.delete() }
+                false
+            }
+            if (gpuAttempt && outputFile.exists() && outputFile.length() >= 1024L) {
+                return "GPU"
+            }
+        }
 
         val encoderBundle = createBestVideoEncoder(
             ratio = ratio,
@@ -1235,6 +1552,7 @@ class ExportRenderer(private val context: Context) {
         }
 
         val assets = loadLoadedAssets(project, encW, encH)
+        val scratch = FrameRenderScratch()
         val bmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val pixels = IntArray(encW * encH)
@@ -1274,7 +1592,7 @@ class ExportRenderer(private val context: Context) {
                 val timeSec = frame.toFloat() / fps.toFloat()
 
                 val fft = sampleFftForFrame(timeline, timeMs, timeMs / 1000f, binsBuf, waveBuf)
-                drawFullFrame(canvas, project, encW, encH, timeMs, timeSec, fft, assets)
+                drawFullFrame(canvas, project, encW, encH, timeMs, timeSec, fft, assets, scratch)
                 bmp.getPixels(pixels, 0, encW, 0, 0, encW, encH)
 
                 var queued = false
@@ -1355,7 +1673,7 @@ class ExportRenderer(private val context: Context) {
                     val elapsed = ((now - startWall) / 1000f).coerceAtLeast(0.1f)
                     val curFps = (frame + 1) / elapsed
                     val eta = ((totalFrames - frame - 1) / curFps.coerceAtLeast(0.5f)).toInt()
-                    onFrameProgress((frame + 1f) / totalFrames.toFloat() * 0.92f, curFps, curFps / fps, eta)
+                    onFrameProgress((frame + 1f) / totalFrames.toFloat() * 0.92f, curFps, curFps / fps, eta, "CPU")
                 }
             }
 
@@ -1396,7 +1714,7 @@ class ExportRenderer(private val context: Context) {
 
             // Flush any remaining audio samples up to the end of the clip duration
             pumpAudioUpTo(maxAudioUs)
-            onFrameProgress(1f, fps.toFloat(), 1f, 0)
+            onFrameProgress(1f, fps.toFloat(), 1f, 0, "CPU")
         } finally {
             assets.recycle()
             bmp.recycle()
@@ -1413,7 +1731,6 @@ class ExportRenderer(private val context: Context) {
                 if (!muxerStarted || muxerStopped) {
                     runCatching { activeMuxer.release() }
                 } else {
-                    // Started but missing track samples: stop cleanly inside runCatching, release, and delete corrupt file.
                     runCatching { activeMuxer.stop() }
                     runCatching { activeMuxer.release() }
                     runCatching { outputFile.delete() }
@@ -1424,6 +1741,361 @@ class ExportRenderer(private val context: Context) {
         if (!outputFile.exists() || outputFile.length() < 1024L) {
             error("Exported MP4 file is empty or corrupted")
         }
+        return "CPU"
+    }
+
+    /**
+     * Hardware-accelerated zero-copy EGL14 Surface encoding pipeline with double-buffered
+     * Bitmap A/B producer/consumer concurrency. Frame N+1 renders on CPU while frame N uploads
+     * directly to the encoder Surface via GLUtils.texSubImage2D() with nanosecond CFR PTS.
+     */
+    private suspend fun encodeWithGpuSurface(
+        project: SonoraProject,
+        ratio: AspectRatioPreset,
+        width: Int,
+        height: Int,
+        startOffsetMs: Long,
+        totalSec: Int,
+        fps: Int,
+        totalFrames: Int,
+        config: ExportConfig,
+        timeline: SpectrumTimeline?,
+        audioFile: File?,
+        outputFile: File,
+        onFrameProgress: (Float, Float, Float, Int) -> Unit,
+    ) = coroutineScope {
+        val encoderBundle = createSurfaceVideoEncoder(
+            ratio = ratio,
+            requestedWidth = width,
+            requestedHeight = height,
+            fps = fps,
+            bitrateMbps = config.bitrateMbps,
+            preferredMime = config.codec.mimeType,
+        ) ?: throw IllegalStateException("No COLOR_FormatSurface encoder available")
+
+        val activeEncoder = encoderBundle.codec
+        val inputSurface = encoderBundle.inputSurface
+            ?: run {
+                runCatching { activeEncoder.release() }
+                throw IllegalStateException("Encoder did not provide input Surface")
+            }
+        val encW = encoderBundle.width
+        val encH = encoderBundle.height
+
+        if (outputFile.exists()) outputFile.delete()
+        var eglEncoder: SurfaceEglEncoder? = null
+        var muxer: MediaMuxer? = null
+        var videoTrackIdx = -1
+        var audioTrackIdx = -1
+        var muxerStarted = false
+        var muxerStopped = false
+        var videoSamplesWritten = 0
+        var audioSamplesWritten = 0
+        var lastVideoPtsUs = -1L
+        var lastAudioPtsUs = -1L
+        var audioEosReached = false
+        val maxAudioUs = totalSec * 1_000_000L
+        val audioSampleBuf = ByteBuffer.allocateDirect(64 * 1024)
+        val audioInfo = MediaCodec.BufferInfo()
+
+        val audioExtractor = if (audioFile != null && audioFile.exists() && audioFile.length() > 128L) {
+            runCatching {
+                MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+            }.getOrNull()
+        } else null
+        var audioSourceTrack = -1
+        var audioFormat: MediaFormat? = null
+        if (audioExtractor != null) {
+            for (t in 0 until audioExtractor.trackCount) {
+                val f = audioExtractor.getTrackFormat(t)
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioExtractor.selectTrack(t)
+                    audioSampleBuf.clear()
+                    val peekSz = runCatching { audioExtractor.readSampleData(audioSampleBuf, 0) }.getOrDefault(-1)
+                    val peekPts = audioExtractor.sampleTime
+                    if (peekSz > 0 && peekPts in 0L..maxAudioUs) {
+                        audioSourceTrack = t
+                        audioFormat = f
+                    } else {
+                        audioEosReached = true
+                    }
+                    break
+                }
+            }
+        }
+
+        fun pumpAudioUpTo(limitPtsUs: Long) {
+            val activeMuxer = muxer ?: return
+            val extractor = audioExtractor ?: return
+            if (!muxerStarted || audioTrackIdx < 0 || audioSourceTrack < 0 || audioEosReached) return
+            while (!audioEosReached) {
+                audioSampleBuf.clear()
+                val sz = runCatching { extractor.readSampleData(audioSampleBuf, 0) }.getOrDefault(-1)
+                if (sz < 0) {
+                    audioEosReached = true
+                    break
+                }
+                val rawPts = extractor.sampleTime
+                if (rawPts < 0L || rawPts > maxAudioUs) {
+                    audioEosReached = true
+                    break
+                }
+                if (sz > 0) {
+                    val pts = if (rawPts <= lastAudioPtsUs) lastAudioPtsUs + 1L else rawPts
+                    val codecFlags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else 0
+                    audioSampleBuf.position(0)
+                    audioSampleBuf.limit(sz)
+                    audioInfo.set(0, sz, pts, codecFlags)
+                    activeMuxer.writeSampleData(audioTrackIdx, audioSampleBuf, audioInfo)
+                    lastAudioPtsUs = pts
+                    audioSamplesWritten++
+                    extractor.advance()
+                    if (pts >= limitPtsUs) break
+                } else {
+                    extractor.advance()
+                }
+            }
+        }
+
+        var pendingVideoFormat: MediaFormat? = null
+        val pendingVideoSamples = mutableListOf<Pair<ByteBuffer, MediaCodec.BufferInfo>>()
+        fun ensureMuxerStartedWithFirstSample() {
+            if (muxerStarted) return
+            val vf = pendingVideoFormat ?: return
+            if (pendingVideoSamples.isEmpty()) return
+            val created = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = created
+            videoTrackIdx = created.addTrack(vf)
+            if (audioFormat != null && !audioEosReached) {
+                runCatching {
+                    audioTrackIdx = created.addTrack(audioFormat)
+                }.onFailure {
+                    audioTrackIdx = -1
+                    audioEosReached = true
+                }
+            }
+            created.start()
+            muxerStarted = true
+            pendingVideoSamples.forEach { (b, info) ->
+                if (info.presentationTimeUs > lastVideoPtsUs) {
+                    created.writeSampleData(videoTrackIdx, b, info)
+                    lastVideoPtsUs = info.presentationTimeUs
+                    videoSamplesWritten++
+                }
+            }
+            pendingVideoSamples.clear()
+            pumpAudioUpTo(lastVideoPtsUs.coerceAtLeast(0L))
+        }
+
+        fun onVideoFormatReady(vf: MediaFormat) {
+            pendingVideoFormat = vf
+            ensureMuxerStartedWithFirstSample()
+        }
+
+        fun writeVideoSample(buf: ByteBuffer, info: MediaCodec.BufferInfo) {
+            val activeMuxer = muxer
+            if (muxerStarted && activeMuxer != null && videoTrackIdx >= 0) {
+                val safePts = if (info.presentationTimeUs <= lastVideoPtsUs) lastVideoPtsUs + 1L else info.presentationTimeUs
+                val safeInfo = MediaCodec.BufferInfo().apply {
+                    set(info.offset, info.size, safePts, info.flags)
+                }
+                activeMuxer.writeSampleData(videoTrackIdx, buf, safeInfo)
+                lastVideoPtsUs = safePts
+                videoSamplesWritten++
+            } else {
+                val copy = ByteBuffer.allocateDirect(info.size)
+                val dup = buf.duplicate()
+                dup.position(info.offset)
+                dup.limit(info.offset + info.size)
+                copy.put(dup)
+                copy.flip()
+                val copyInfo = MediaCodec.BufferInfo().apply {
+                    set(0, info.size, info.presentationTimeUs.coerceAtLeast(0L), info.flags)
+                }
+                pendingVideoSamples.add(copy to copyInfo)
+                ensureMuxerStartedWithFirstSample()
+            }
+        }
+
+        val assets = loadLoadedAssets(project, encW, encH)
+        val scratch = FrameRenderScratch()
+        val bmpPool = Array(2) { Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888) }
+        val canvases = Array(2) { Canvas(bmpPool[it]) }
+        val freeBufChan = Channel<Int>(capacity = 2).apply {
+            trySend(0)
+            trySend(1)
+        }
+        val readyFrameChan = Channel<Triple<Int, Int, Long>>(capacity = 2)
+        val binsBuf = FloatArray(64)
+        val waveBuf = FloatArray(64)
+        val videoInfo = MediaCodec.BufferInfo()
+        val startWall = System.currentTimeMillis()
+        var lastProgressWall = 0L
+
+        val producerJob = launch(Dispatchers.Default) {
+            try {
+                for (frame in 0 until totalFrames) {
+                    coroutineContext.ensureActive()
+                    val bufIdx = freeBufChan.receive()
+                    val timeMs = startOffsetMs + (frame * 1000L) / fps
+                    val timeSec = frame.toFloat() / fps.toFloat()
+                    val fft = sampleFftForFrame(timeline, timeMs, timeMs / 1000f, binsBuf, waveBuf)
+                    drawFullFrame(canvases[bufIdx], project, encW, encH, timeMs, timeSec, fft, assets, scratch)
+                    val ptsNs = (frame * 1_000_000_000L) / fps
+                    readyFrameChan.send(Triple(frame, bufIdx, ptsNs))
+                }
+            } finally {
+                readyFrameChan.close()
+            }
+        }
+
+        try {
+            eglEncoder = SurfaceEglEncoder(inputSurface, encW, encH)
+            for ((frame, bufIdx, ptsNs) in readyFrameChan) {
+                coroutineContext.ensureActive()
+                eglEncoder.renderBitmapFrame(bmpPool[bufIdx], ptsNs)
+                freeBufChan.send(bufIdx)
+
+                drainVideoToMuxer(
+                    encoder = activeEncoder,
+                    bufferInfo = videoInfo,
+                    endOfStream = false,
+                    onFormatReady = ::onVideoFormatReady,
+                    onSample = ::writeVideoSample,
+                )
+                pumpAudioUpTo(lastVideoPtsUs)
+
+                val now = System.currentTimeMillis()
+                if (frame == 0 || frame == totalFrames - 1 || now - lastProgressWall >= 140L) {
+                    lastProgressWall = now
+                    val elapsed = ((now - startWall) / 1000f).coerceAtLeast(0.08f)
+                    val curFps = (frame + 1) / elapsed
+                    val eta = ((totalFrames - frame - 1) / curFps.coerceAtLeast(0.5f)).toInt()
+                    onFrameProgress((frame + 1f) / totalFrames.toFloat() * 0.94f, curFps, curFps / fps, eta)
+                }
+            }
+            producerJob.join()
+
+            runCatching { activeEncoder.signalEndOfInputStream() }
+            drainVideoToMuxer(
+                encoder = activeEncoder,
+                bufferInfo = videoInfo,
+                endOfStream = true,
+                onFormatReady = ::onVideoFormatReady,
+                onSample = ::writeVideoSample,
+            )
+
+            if (!muxerStarted || videoSamplesWritten == 0) {
+                error("GPU encoder produced no video frames")
+            }
+
+            pumpAudioUpTo(maxAudioUs)
+            onFrameProgress(1f, fps.toFloat(), 1f, 0)
+        } finally {
+            producerJob.cancel()
+            freeBufChan.close()
+            readyFrameChan.close()
+            runCatching { eglEncoder?.release() }
+            assets.recycle()
+            bmpPool.forEach { runCatching { it.recycle() } }
+            runCatching { audioExtractor?.release() }
+            runCatching { activeEncoder.stop() }
+            runCatching { activeEncoder.release() }
+            runCatching { inputSurface.release() }
+            val activeMuxer = muxer
+            if (activeMuxer != null) {
+                val allTracksPopulated = videoSamplesWritten > 0 && (audioTrackIdx < 0 || audioSamplesWritten > 0)
+                if (muxerStarted && !muxerStopped && allTracksPopulated) {
+                    runCatching { activeMuxer.stop() }.onFailure { Log.w(TAG, "GPU muxer.stop failed", it) }
+                    muxerStopped = true
+                }
+                if (!muxerStarted || muxerStopped) {
+                    runCatching { activeMuxer.release() }
+                } else {
+                    runCatching { activeMuxer.stop() }
+                    runCatching { activeMuxer.release() }
+                    runCatching { outputFile.delete() }
+                }
+            }
+        }
+    }
+
+    private fun createSurfaceVideoEncoder(
+        ratio: AspectRatioPreset,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        fps: Int,
+        bitrateMbps: Int,
+        preferredMime: String,
+    ): ConfiguredVideoEncoder? {
+        val mimes = buildList {
+            add(preferredMime)
+            if (preferredMime != "video/avc") add("video/avc")
+        }
+        val shortSides = buildList {
+            val reqShort = min(requestedWidth, requestedHeight)
+            add(reqShort)
+            if (reqShort > 720) add(720)
+            if (reqShort > 480) add(480)
+        }
+        val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        for (mime in mimes) {
+            val candidates = codecList.codecInfos.filter { info ->
+                info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }
+            for (shortSide in shortSides) {
+                val (baseW, baseH) = computeDimensions(ratio, shortSide)
+                for (info in candidates) {
+                    val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
+                    val videoCaps = caps.videoCapabilities ?: continue
+                    if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
+                    val wAlign = videoCaps.widthAlignment.coerceAtLeast(2)
+                    val hAlign = videoCaps.heightAlignment.coerceAtLeast(2)
+                    val w = ((baseW / wAlign) * wAlign).coerceIn(
+                        videoCaps.supportedWidths.lower,
+                        videoCaps.supportedWidths.upper,
+                    )
+                    val h = ((baseH / hAlign) * hAlign).coerceIn(
+                        videoCaps.supportedHeights.lower,
+                        videoCaps.supportedHeights.upper,
+                    )
+                    if (!videoCaps.isSizeSupported(w, h)) continue
+
+                    val bitrate = bitrateMbps.coerceIn(2, 24) * 1_000_000
+                    val clampedBitrate = videoCaps.bitrateRange?.let {
+                        bitrate.coerceIn(it.lower, it.upper)
+                    } ?: bitrate
+
+                    val result = runCatching {
+                        val format = MediaFormat.createVideoFormat(mime, w, h).apply {
+                            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                            setInteger(MediaFormat.KEY_BIT_RATE, clampedBitrate)
+                            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        }
+                        val codec = MediaCodec.createByCodecName(info.name)
+                        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        val surface = codec.createInputSurface()
+                        codec.start()
+                        ConfiguredVideoEncoder(
+                            codec = codec,
+                            width = w,
+                            height = h,
+                            colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                            mime = mime,
+                            inputSurface = surface,
+                        )
+                    }.getOrNull()
+                    if (result != null) {
+                        Log.i(TAG, "Using GPU Surface encoder ${info.name} ($mime) ${w}x${h} @${fps}fps")
+                        return result
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun createBestVideoEncoder(
@@ -1474,7 +2146,7 @@ class ExportRenderer(private val context: Context) {
 
                     for (cf in colorPreference) {
                         if (!caps.colorFormats.contains(cf)) continue
-                        val bitrate = bitrateMbps.coerceIn(2, 16) * 1_000_000
+                        val bitrate = bitrateMbps.coerceIn(2, 24) * 1_000_000
                         val clampedBitrate = videoCaps.bitrateRange?.let {
                             bitrate.coerceIn(it.lower, it.upper)
                         } ?: bitrate
@@ -2189,7 +2861,7 @@ class ExportRenderer(private val context: Context) {
     }
 
     /** Fallback strided NV12/I420 writer when getInputImage() is unavailable. */
-    private fun writeArgbToYuvByteBuffer(
+    private suspend fun writeArgbToYuvByteBuffer(
         argb: IntArray,
         width: Int,
         height: Int,
@@ -2203,7 +2875,7 @@ class ExportRenderer(private val context: Context) {
         val ySize = stride * sliceHeight
         val tightFits = stride == width && sliceHeight == height && cap >= scratch.size
         if (tightFits) {
-            rgbToYuv420(argb, width, height, scratch, semiPlanar = semiPlanar)
+            rgbToYuv420Parallel(argb, width, height, scratch, semiPlanar = semiPlanar)
             val n = min(scratch.size, cap)
             dst.put(scratch, 0, n)
             return n
@@ -2258,6 +2930,66 @@ class ExportRenderer(private val context: Context) {
             }
         }
         return totalExpected
+    }
+
+    private suspend fun rgbToYuv420Parallel(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        out: ByteArray,
+        semiPlanar: Boolean,
+    ) {
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val frameSize = width * height
+        val pairRows = height / 2
+        val chunkPairRows = (pairRows + workers - 1) / workers
+        coroutineScope {
+            (0 until workers).map { workerIdx ->
+                val startPair = workerIdx * chunkPairRows
+                val endPair = min(pairRows, startPair + chunkPairRows)
+                async(Dispatchers.Default) {
+                    for (pair in startPair until endPair) {
+                        val j = pair * 2
+                        val rowOffset = j * width
+                        val nextRowOffset = rowOffset + width
+                        val hasNextRow = j + 1 < height
+                        var uvIdx = frameSize + pair * width
+                        var uIdx = frameSize + pair * (width / 2)
+                        var vIdx = frameSize + frameSize / 4 + pair * (width / 2)
+                        var i = 0
+                        while (i < width) {
+                            val p00 = argb[rowOffset + i]
+                            val r00 = (p00 shr 16) and 0xFF
+                            val g00 = (p00 shr 8) and 0xFF
+                            val b00 = p00 and 0xFF
+                            out[rowOffset + i] = ((((66 * r00 + 129 * g00 + 25 * b00 + 128) shr 8) + 16).coerceIn(0, 255)).toByte()
+                            val u = (((-38 * r00 - 74 * g00 + 112 * b00 + 128) shr 8) + 128).coerceIn(0, 255).toByte()
+                            val v = (((112 * r00 - 94 * g00 - 18 * b00 + 128) shr 8) + 128).coerceIn(0, 255).toByte()
+                            if (semiPlanar) {
+                                out[uvIdx++] = u
+                                out[uvIdx++] = v
+                            } else {
+                                out[uIdx++] = u
+                                out[vIdx++] = v
+                            }
+                            if (i + 1 < width) {
+                                val p01 = argb[rowOffset + i + 1]
+                                out[rowOffset + i + 1] = ((((66 * ((p01 shr 16) and 0xFF) + 129 * ((p01 shr 8) and 0xFF) + 25 * (p01 and 0xFF) + 128) shr 8) + 16).coerceIn(0, 255)).toByte()
+                            }
+                            if (hasNextRow) {
+                                val p10 = argb[nextRowOffset + i]
+                                out[nextRowOffset + i] = ((((66 * ((p10 shr 16) and 0xFF) + 129 * ((p10 shr 8) and 0xFF) + 25 * (p10 and 0xFF) + 128) shr 8) + 16).coerceIn(0, 255)).toByte()
+                                if (i + 1 < width) {
+                                    val p11 = argb[nextRowOffset + i + 1]
+                                    out[nextRowOffset + i + 1] = ((((66 * ((p11 shr 16) and 0xFF) + 129 * ((p11 shr 8) and 0xFF) + 25 * (p11 and 0xFF) + 128) shr 8) + 16).coerceIn(0, 255)).toByte()
+                                }
+                            }
+                            i += 2
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     private fun rgbToYuv420(argb: IntArray, width: Int, height: Int, out: ByteArray, semiPlanar: Boolean) {

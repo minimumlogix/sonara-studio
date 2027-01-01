@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -72,16 +74,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.audio.FftSnapshot
+import com.example.audio.WordSyncAligner
 import com.example.data.AssetMapper
 import com.example.model.AspectRatioPreset
+import com.example.model.BackgroundClip
+import com.example.model.BackgroundMediaKind
+import com.example.model.BackgroundTimelineEvaluator
+import com.example.model.BackgroundTransition
 import com.example.model.KeyframeEvaluator
 import com.example.model.LutPreset
 import com.example.model.LyricAnimationStyle
 import com.example.model.LyricFontChoice
 import com.example.model.ModTarget
 import com.example.model.ParticleType
+import com.example.model.PreviewQuality
 import com.example.model.ProgressBarStyle
 import com.example.model.SonoraProject
+import com.example.model.StickerKind
 import com.example.model.TurntableStyle
 import com.example.model.formatTimecode
 import com.example.ui.theme.InterFontFamily
@@ -104,6 +113,8 @@ sealed class CanvasSelection {
     data object TrackCard : CanvasSelection()
     data object Lyrics : CanvasSelection()
     data class Spectrum(val layerId: String) : CanvasSelection()
+    data class TextOverlay(val id: String) : CanvasSelection()
+    data class Sticker(val id: String) : CanvasSelection()
 }
 
 private data class ParticleSeed(
@@ -125,6 +136,8 @@ fun LiveStudioCanvas(
     showSafeZones: Boolean = false,
     interactive: Boolean = false,
     hapticsEnabled: Boolean = true,
+    previewQuality: PreviewQuality = PreviewQuality.FULL,
+    isPlaying: Boolean = false,
     selectedElement: CanvasSelection = CanvasSelection.None,
     onSelectElement: (CanvasSelection) -> Unit = {},
     onUpdateProject: ((SonoraProject) -> Unit)? = null,
@@ -186,9 +199,9 @@ fun LiveStudioCanvas(
 
     val bgRes = AssetMapper.drawableResFor(project.media.backgroundAssetId)
     val coverRes = AssetMapper.drawableResFor(project.media.coverAssetId)
-    val bgModel: Any? = if (!project.media.backgroundHidden) {
-        project.media.customBackgroundUri ?: bgRes.takeIf { it != 0 }
-    } else null
+    val bgFrame = remember(project.media, positionMs, project.audio.durationMs) {
+        BackgroundTimelineEvaluator.evaluate(project.media, positionMs, project.audio.durationMs)
+    }
     val coverModel: Any? = project.media.customCoverUri ?: coverRes.takeIf { it != 0 }
     val isInspection = LocalInspectionMode.current
 
@@ -237,9 +250,8 @@ fun LiveStudioCanvas(
                     } else Modifier,
                 ),
         ) {
-            // 1. Background Layer (with ColorMatrix grading matching ExportRenderer)
-            if (bgModel != null) {
-                val previewPainter = if (isInspection && bgRes != 0) painterResource(bgRes) else null
+            // 1. Background Layer: Images, Animated GIFs, Videos (muted by default), Slideshow & Loop Transitions
+            if (bgFrame != null) {
                 val gradeContrast = (project.fx.contrast * project.fx.lutPreset.contrast).coerceIn(0.4f, 2.2f)
                 val gradeSat = (project.fx.saturation * project.fx.lutPreset.saturation).coerceIn(0f, 2.5f)
                 val gradeBrightness = (project.fx.exposure * 72f).coerceIn(-96f, 96f)
@@ -259,25 +271,63 @@ fun LiveStudioCanvas(
                         ColorFilter.colorMatrix(satMatrix)
                     } else null
                 }
-                AsyncImage(
-                    model = bgModel,
-                    contentDescription = "Canvas background artwork",
-                    placeholder = previewPainter,
-                    error = previewPainter,
-                    colorFilter = bgColorFilter,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = beatZoomScale.coerceAtLeast(1.04f)
-                            scaleY = beatZoomScale.coerceAtLeast(1.04f)
+                val blurModifier = if ((project.media.backgroundBlur + kf.blurAdd) * previewQuality.blurScale > 0.04f) {
+                    Modifier.blur((((project.media.backgroundBlur + kf.blurAdd) * previewQuality.blurScale).coerceAtMost(1.5f) * 26f).dp)
+                } else Modifier
+
+                val t = bgFrame.transitionProgress.coerceIn(0f, 1f)
+                val hasTrans = bgFrame.nextClip != null && t > 0f && bgFrame.activeTransition != BackgroundTransition.NONE
+                val curAlpha = when {
+                    !hasTrans -> 1f
+                    bgFrame.activeTransition == BackgroundTransition.CROSSFADE -> 1f - t
+                    bgFrame.activeTransition == BackgroundTransition.ZOOM_FADE -> 1f - t
+                    else -> 1f
+                }
+                val curZoom = if (hasTrans && bgFrame.activeTransition == BackgroundTransition.ZOOM_FADE) 1f + t * 0.14f else 1f
+                val curShiftX = if (hasTrans && bgFrame.activeTransition == BackgroundTransition.SLIDE_LEFT) -t else 0f
+
+                Box(modifier = Modifier.fillMaxSize().then(blurModifier)) {
+                    BackgroundClipSurface(
+                        clip = bgFrame.currentClip,
+                        localMs = bgFrame.currentLocalMs,
+                        isPlaying = isPlaying,
+                        isInspection = isInspection,
+                        fallbackRes = bgRes,
+                        colorFilter = bgColorFilter,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = (beatZoomScale * curZoom).coerceAtLeast(1.04f)
+                                scaleY = (beatZoomScale * curZoom).coerceAtLeast(1.04f)
+                                translationX = curShiftX * size.width
+                                alpha = curAlpha
+                            },
+                    )
+                    if (hasTrans && bgFrame.nextClip != null) {
+                        val nextAlpha = when (bgFrame.activeTransition) {
+                            BackgroundTransition.CROSSFADE, BackgroundTransition.ZOOM_FADE -> t
+                            else -> 1f
                         }
-                        .then(
-                            if (project.media.backgroundBlur + kf.blurAdd > 0.04f) {
-                                Modifier.blur(((project.media.backgroundBlur + kf.blurAdd).coerceAtMost(1.5f) * 26f).dp)
-                            } else Modifier,
-                        ),
-                )
+                        val nextZoom = if (bgFrame.activeTransition == BackgroundTransition.ZOOM_FADE) 1.12f - t * 0.12f else 1f
+                        val nextShiftX = if (bgFrame.activeTransition == BackgroundTransition.SLIDE_LEFT) 1f - t else 0f
+                        BackgroundClipSurface(
+                            clip = bgFrame.nextClip,
+                            localMs = bgFrame.nextLocalMs,
+                            isPlaying = isPlaying,
+                            isInspection = isInspection,
+                            fallbackRes = bgRes,
+                            colorFilter = bgColorFilter,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = (beatZoomScale * nextZoom).coerceAtLeast(1.04f)
+                                    scaleY = (beatZoomScale * nextZoom).coerceAtLeast(1.04f)
+                                    translationX = nextShiftX * size.width
+                                    alpha = nextAlpha
+                                },
+                        )
+                    }
+                }
             } else {
                 Box(
                     modifier = Modifier
@@ -397,13 +447,13 @@ fun LiveStudioCanvas(
                 }
             }
 
-            // 3. GPU-style Atmosphere Particle System
+            // 3. GPU-style Atmosphere Particle System (scaled by PreviewQuality)
             if (project.fx.particleType != ParticleType.NONE && project.fx.particleDensity > 0.02f) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     drawAtmosphereParticles(
                         type = project.fx.particleType,
                         seeds = particles,
-                        density = project.fx.particleDensity,
+                        density = (project.fx.particleDensity * previewQuality.particleFactor).coerceIn(0f, 1f),
                         speed = project.fx.particleSpeed * (1f + abs(modValue(ModTarget.PARTICLE_SPEED)) * 0.8f),
                         wind = project.fx.particleWind,
                         timeSec = timeSec,
@@ -467,6 +517,9 @@ fun LiveStudioCanvas(
             } else if (project.widgets.turntableStyle == TurntableStyle.CASSETTE) {
                 CassetteReelWidget(
                     title = project.widgets.trackTitle,
+                    coverModel = coverModel,
+                    coverRes = coverRes,
+                    isInspection = isInspection,
                     timeSec = timeSec,
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -688,6 +741,210 @@ fun LiveStudioCanvas(
                 )
             }
 
+            // 6b. Custom Text Overlays (Tappable, Draggable, Rotatable)
+            project.textOverlays.forEach { overlay ->
+                val isSel = selectedElement is CanvasSelection.TextOverlay && selectedElement.id == overlay.id
+                val fontFamily = when (overlay.font) {
+                    LyricFontChoice.INTER -> InterFontFamily
+                    LyricFontChoice.SPACE_GROTESK -> SpaceGroteskFontFamily
+                    LyricFontChoice.PLAYFAIR -> PlayfairDisplayFontFamily
+                    LyricFontChoice.JETBRAINS_MONO -> JetBrainsMonoFontFamily
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset {
+                            IntOffset(
+                                (overlay.offsetX * canvasPx.width).roundToInt(),
+                                (overlay.offsetY * canvasPx.height).roundToInt(),
+                            )
+                        }
+                        .graphicsLayer {
+                            rotationZ = overlay.rotationDeg
+                            alpha = overlay.opacity.coerceIn(0.05f, 1f)
+                        }
+                        .then(
+                            if (overlay.bgPill) {
+                                Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(overlay.bgColorHex))
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            } else {
+                                Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            },
+                        )
+                        .then(
+                            if (isSel) {
+                                Modifier
+                                    .border(1.3.dp, SonoraColors.AccentReactive, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            } else Modifier,
+                        )
+                        .then(
+                            if (interactive) {
+                                Modifier
+                                    .pointerInput("txt_tap_${overlay.id}") {
+                                        detectTapGestures { onSelectElement(CanvasSelection.TextOverlay(overlay.id)) }
+                                    }
+                                    .pointerInput("txt_drag_${overlay.id}") {
+                                        detectDragGestures(
+                                            onDragStart = { onSelectElement(CanvasSelection.TextOverlay(overlay.id)) },
+                                            onDragEnd = { snapCenterX = false; snapCenterY = false },
+                                            onDragCancel = { snapCenterX = false; snapCenterY = false },
+                                        ) { change, drag ->
+                                            change.consume()
+                                            val p = latestProject
+                                            val wPx = canvasPx.width.coerceAtLeast(1).toFloat()
+                                            val hPx = canvasPx.height.coerceAtLeast(1).toFloat()
+                                            latestOnUpdate?.invoke(
+                                                p.copy(
+                                                    textOverlays = p.textOverlays.map { item ->
+                                                        if (item.id == overlay.id) {
+                                                            item.copy(
+                                                                offsetX = snapOffset(item.offsetX + drag.x / wPx, true),
+                                                                offsetY = snapOffset(item.offsetY + drag.y / hPx, false),
+                                                            )
+                                                        } else item
+                                                    },
+                                                ),
+                                            )
+                                        }
+                                    }
+                            } else Modifier,
+                        ),
+                ) {
+                    Text(
+                        text = overlay.text.ifBlank { "Text" },
+                        fontFamily = fontFamily,
+                        fontWeight = if (overlay.bold) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = (overlay.fontSizeSp * 0.62f).coerceIn(10f, 44f).sp,
+                        letterSpacing = (overlay.letterSpacing * 10f).sp,
+                        color = Color(overlay.colorHex),
+                        textAlign = TextAlign.Center,
+                        style = TextStyle(
+                            shadow = if (overlay.shadow) {
+                                Shadow(color = Color.Black.copy(alpha = 0.72f), offset = Offset(0f, 2f), blurRadius = 6f)
+                            } else null,
+                        ),
+                    )
+                }
+            }
+
+            // 6c. Emoji & Animated GIF / Local Image Stickers (Tappable, Draggable, Rotatable)
+            val context = androidx.compose.ui.platform.LocalContext.current
+            project.stickers.forEach { sticker ->
+                val isSel = selectedElement is CanvasSelection.Sticker && selectedElement.id == sticker.id
+                val baseDp = (outerMin * 0.16f * sticker.scale.coerceIn(0.3f, 2.8f)).dp
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset {
+                            IntOffset(
+                                (sticker.offsetX * canvasPx.width).roundToInt(),
+                                (sticker.offsetY * canvasPx.height).roundToInt(),
+                            )
+                        }
+                        .graphicsLayer {
+                            rotationZ = sticker.rotationDeg
+                            alpha = sticker.opacity.coerceIn(0.05f, 1f)
+                        }
+                        .then(
+                            if (isSel) {
+                                Modifier
+                                    .border(1.3.dp, SonoraColors.AccentReactive, RoundedCornerShape(10.dp))
+                                    .padding(4.dp)
+                            } else Modifier,
+                        )
+                        .then(
+                            if (interactive) {
+                                Modifier
+                                    .pointerInput("stk_tap_${sticker.id}") {
+                                        detectTapGestures { onSelectElement(CanvasSelection.Sticker(sticker.id)) }
+                                    }
+                                    .pointerInput("stk_drag_${sticker.id}") {
+                                        detectDragGestures(
+                                            onDragStart = { onSelectElement(CanvasSelection.Sticker(sticker.id)) },
+                                            onDragEnd = { snapCenterX = false; snapCenterY = false },
+                                            onDragCancel = { snapCenterX = false; snapCenterY = false },
+                                        ) { change, drag ->
+                                            change.consume()
+                                            val p = latestProject
+                                            val wPx = canvasPx.width.coerceAtLeast(1).toFloat()
+                                            val hPx = canvasPx.height.coerceAtLeast(1).toFloat()
+                                            latestOnUpdate?.invoke(
+                                                p.copy(
+                                                    stickers = p.stickers.map { item ->
+                                                        if (item.id == sticker.id) {
+                                                            item.copy(
+                                                                offsetX = snapOffset(item.offsetX + drag.x / wPx, true),
+                                                                offsetY = snapOffset(item.offsetY + drag.y / hPx, false),
+                                                            )
+                                                        } else item
+                                                    },
+                                                ),
+                                            )
+                                        }
+                                    }
+                            } else Modifier,
+                        ),
+                ) {
+                    if (sticker.kind == StickerKind.EMOJI) {
+                        val isWordBadge = sticker.value.length > 2 && sticker.value.all { it.isLetter() }
+                        if (isWordBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SonoraColors.AccentPrimary.copy(alpha = 0.88f))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = sticker.value,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = (12f * sticker.scale.coerceIn(0.4f, 2.5f)).sp,
+                                    color = Color.White,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = sticker.value,
+                                fontSize = (34f * sticker.scale.coerceIn(0.35f, 2.6f)).sp,
+                            )
+                        }
+                    } else {
+                        val isGif = sticker.value.lowercase().endsWith(".gif")
+                        if (isGif && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            androidx.compose.ui.viewinterop.AndroidView(
+                                factory = { ctx ->
+                                    android.widget.ImageView(ctx).apply {
+                                        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                                    }
+                                },
+                                update = { iv ->
+                                    val anim = GifFrameHelper.loadAnimatedDrawable(context, sticker.value)
+                                    if (anim != null) {
+                                        iv.setImageDrawable(anim)
+                                    } else {
+                                        GifFrameHelper.decodeStaticOrFirstFrame(context, sticker.value)?.let {
+                                            iv.setImageBitmap(it)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(baseDp),
+                            )
+                        } else {
+                            AsyncImage(
+                                model = sticker.value,
+                                contentDescription = sticker.label.ifBlank { "Sticker" },
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.size(baseDp),
+                            )
+                        }
+                    }
+                }
+            }
+
             // 7. Playback Progress Bar & Song Timer Widget
             if (project.widgets.progressBarStyle != ProgressBarStyle.NONE || project.widgets.showTimer) {
                 val dur = project.audio.durationMs.coerceAtLeast(1000L)
@@ -790,8 +1047,8 @@ fun LiveStudioCanvas(
                         y += 5f
                     }
                 }
-                if (project.fx.filmGrain > 0.03f) {
-                    val dots = (project.fx.filmGrain * 180).toInt()
+                if (project.fx.filmGrain > 0.03f && previewQuality.grainFactor > 0.05f) {
+                    val dots = (project.fx.filmGrain * 180 * previewQuality.grainFactor).toInt()
                     val rng = Random((timeSec * 12f).toInt())
                     for (i in 0 until dots) {
                         drawCircle(
@@ -863,6 +1120,8 @@ fun LiveStudioCanvas(
                     CanvasSelection.Lyrics -> "Lyrics"
                     is CanvasSelection.Spectrum ->
                         project.spectrumLayers.firstOrNull { it.id == selectedElement.layerId }?.type?.label ?: "Spectrum"
+                    is CanvasSelection.TextOverlay -> "Text"
+                    is CanvasSelection.Sticker -> "Sticker"
                     CanvasSelection.None -> ""
                 }
                 Row(
@@ -915,6 +1174,16 @@ fun LiveStudioCanvas(
                                                 if (it.id == selectedElement.layerId) it.copy(offsetX = 0f, offsetY = 0f) else it
                                             },
                                         )
+                                        is CanvasSelection.TextOverlay -> p.copy(
+                                            textOverlays = p.textOverlays.map {
+                                                if (it.id == selectedElement.id) it.copy(offsetX = 0f, offsetY = -0.14f) else it
+                                            },
+                                        )
+                                        is CanvasSelection.Sticker -> p.copy(
+                                            stickers = p.stickers.map {
+                                                if (it.id == selectedElement.id) it.copy(offsetX = 0.22f, offsetY = -0.18f) else it
+                                            },
+                                        )
                                         else -> p
                                     }
                                     latestOnUpdate?.invoke(reset)
@@ -956,6 +1225,7 @@ fun LiveStudioCanvas(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SyncedLyricOverlay(
     project: SonoraProject,
@@ -993,9 +1263,13 @@ private fun SyncedLyricOverlay(
         ((1f - (lineProgress * 6f).coerceIn(0f, 1f)) * 12f).dp
     } else 0.dp
 
-    val textColor = if (project.lyrics.animation == LyricAnimationStyle.KARAOKE && lineProgress > 0.08f) {
-        lerpColor(Color(project.lyrics.textColorHex), Color(project.lyrics.highlightColorHex), (lineProgress * 1.2f).coerceIn(0f, 1f))
-    } else Color(project.lyrics.textColorHex)
+    val baseColor = Color(project.lyrics.textColorHex)
+    val hlColor = Color(project.lyrics.highlightColorHex)
+    val shadowObj = if (project.lyrics.dropShadow) {
+        Shadow(color = Color.Black.copy(alpha = 0.85f), offset = Offset(0f, 2f), blurRadius = 8f)
+    } else null
+    val lyricFontSize = (project.lyrics.fontSizeSp * 0.62f).sp
+    val useWordKaraoke = project.lyrics.animation == LyricAnimationStyle.KARAOKE && project.lyrics.wordLevelKaraoke
 
     Box(
         modifier = modifier
@@ -1010,22 +1284,91 @@ private fun SyncedLyricOverlay(
                 } else Modifier,
             ),
     ) {
-        Text(
-            text = displayText,
-            style = TextStyle(
-                fontFamily = fontFamily,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = (project.lyrics.fontSizeSp * 0.62f).sp,
-                letterSpacing = project.lyrics.letterSpacing.sp,
-                color = textColor,
-                textAlign = TextAlign.Center,
-                shadow = if (project.lyrics.dropShadow) {
-                    Shadow(color = Color.Black.copy(alpha = 0.85f), offset = Offset(0f, 2f), blurRadius = 8f)
-                } else null,
-            ),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (useWordKaraoke) {
+            val (timedWords, activeWordIdx) = WordSyncAligner.resolveWordSweep(current, nextTime, positionMs)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                timedWords.forEachIndexed { idx, lw ->
+                    when {
+                        idx < activeWordIdx -> {
+                            Text(
+                                text = lw.text,
+                                style = TextStyle(
+                                    fontFamily = fontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = lyricFontSize,
+                                    letterSpacing = project.lyrics.letterSpacing.sp,
+                                    color = hlColor,
+                                    shadow = shadowObj,
+                                ),
+                            )
+                        }
+                        idx == activeWordIdx -> {
+                            val span = (lw.endMs - lw.startMs).coerceAtLeast(80L)
+                            val frac = ((positionMs - lw.startMs).toFloat() / span).coerceIn(0f, 1f)
+                            val pop = 1f + 0.06f * sin(frac * PI.toFloat())
+                            val edgeLow = (frac - 0.08f).coerceIn(0f, 0.99f)
+                            val edgeHigh = (frac + 0.08f).coerceIn(edgeLow + 0.01f, 1f)
+                            Text(
+                                text = lw.text,
+                                style = TextStyle(
+                                    fontFamily = fontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = lyricFontSize,
+                                    letterSpacing = project.lyrics.letterSpacing.sp,
+                                    brush = Brush.horizontalGradient(
+                                        colorStops = arrayOf(
+                                            0f to hlColor,
+                                            edgeLow to hlColor,
+                                            edgeHigh to baseColor.copy(alpha = 0.72f),
+                                            1f to baseColor.copy(alpha = 0.72f),
+                                        ),
+                                    ),
+                                    shadow = shadowObj,
+                                ),
+                                modifier = Modifier.graphicsLayer {
+                                    scaleX = pop
+                                    scaleY = pop
+                                },
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = lw.text,
+                                style = TextStyle(
+                                    fontFamily = fontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = lyricFontSize,
+                                    letterSpacing = project.lyrics.letterSpacing.sp,
+                                    color = baseColor.copy(alpha = 0.72f),
+                                    shadow = shadowObj,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            val textColor = if (project.lyrics.animation == LyricAnimationStyle.KARAOKE && lineProgress > 0.08f) {
+                lerpColor(baseColor, hlColor, (lineProgress * 1.2f).coerceIn(0f, 1f))
+            } else baseColor
+            Text(
+                text = displayText,
+                style = TextStyle(
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = lyricFontSize,
+                    letterSpacing = project.lyrics.letterSpacing.sp,
+                    color = textColor,
+                    textAlign = TextAlign.Center,
+                    shadow = shadowObj,
+                ),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1087,33 +1430,135 @@ private fun VinylTurntableWidget(
 }
 
 @Composable
+private fun BackgroundClipSurface(
+    clip: BackgroundClip,
+    localMs: Long,
+    isPlaying: Boolean,
+    isInspection: Boolean,
+    fallbackRes: Int,
+    colorFilter: ColorFilter?,
+    modifier: Modifier = Modifier,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val assetId = BackgroundTimelineEvaluator.assetIdFromUri(clip.uri)
+    val resolvedRes = assetId?.let { AssetMapper.drawableResFor(it) } ?: 0
+    when {
+        assetId != null && resolvedRes != 0 -> {
+            val previewPainter = if (isInspection) painterResource(resolvedRes) else null
+            AsyncImage(
+                model = resolvedRes,
+                contentDescription = clip.label,
+                placeholder = previewPainter,
+                error = previewPainter,
+                colorFilter = colorFilter,
+                contentScale = ContentScale.Crop,
+                modifier = modifier,
+            )
+        }
+        assetId != null -> {
+            Box(
+                modifier = modifier.background(
+                    Brush.radialGradient(listOf(Color(0xFF1B1930), SonoraColors.BgCanvas)),
+                ),
+            )
+        }
+        clip.kind == BackgroundMediaKind.VIDEO -> {
+            VideoBackgroundView(
+                uriString = clip.uri,
+                targetLocalMs = localMs,
+                muted = clip.muted,
+                volume = clip.volume,
+                isPlaying = isPlaying,
+                modifier = modifier,
+            )
+        }
+        clip.kind == BackgroundMediaKind.GIF && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P -> {
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { ctx ->
+                    android.widget.ImageView(ctx).apply {
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                    }
+                },
+                update = { iv ->
+                    val anim = GifFrameHelper.loadAnimatedDrawable(context, clip.uri)
+                    if (anim != null) {
+                        iv.setImageDrawable(anim)
+                    } else {
+                        GifFrameHelper.decodeStaticOrFirstFrame(context, clip.uri, maxDim = 960)?.let {
+                            iv.setImageBitmap(it)
+                        }
+                    }
+                },
+                modifier = modifier,
+            )
+        }
+        else -> {
+            val previewPainter = if (isInspection && fallbackRes != 0) painterResource(fallbackRes) else null
+            AsyncImage(
+                model = clip.uri,
+                contentDescription = clip.label,
+                placeholder = previewPainter,
+                error = previewPainter,
+                colorFilter = colorFilter,
+                contentScale = ContentScale.Crop,
+                modifier = modifier,
+            )
+        }
+    }
+}
+
+@Composable
 private fun CassetteReelWidget(
     title: String,
+    coverModel: Any?,
+    coverRes: Int,
+    isInspection: Boolean,
     timeSec: Float,
     modifier: Modifier = Modifier,
 ) {
     Box(
         modifier = modifier
-            .width(144.dp)
-            .height(92.dp)
+            .width(152.dp)
+            .height(96.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xD815181F))
             .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
-            .padding(10.dp),
+            .padding(9.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = title.uppercase(),
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 8.sp,
-                color = SonoraColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (coverModel != null) {
+                    val previewPainter = if (isInspection && coverRes != 0) painterResource(coverRes) else null
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = "Cassette album art",
+                        placeholder = previewPainter,
+                        error = previewPainter,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(4.dp)),
+                    )
+                }
+                Text(
+                    text = title.uppercase(),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 8.sp,
+                    color = SonoraColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

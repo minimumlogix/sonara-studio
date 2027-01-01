@@ -56,6 +56,8 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Subtitles
+import androidx.compose.material.icons.outlined.EmojiEmotions
+import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
@@ -97,18 +99,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audio.FftSnapshot
+import com.example.audio.WhisperModelInfo
 import com.example.model.AspectRatioPreset
 import com.example.model.ExportJob
 import com.example.model.Keyframe
 import com.example.model.KeyframeEasing
 import com.example.model.ModTarget
 import com.example.model.ModulationBinding
+import com.example.model.PreviewQuality
 import com.example.model.SonoraProject
 import com.example.model.StudioTool
 import com.example.model.formatTimecode
 import com.example.ui.canvas.CanvasSelection
 import com.example.ui.canvas.LiveStudioCanvas
+import com.example.data.GifSearchState
+import com.example.data.GifStickerResult
+import com.example.model.StickerOverlayItem
+import com.example.model.TextOverlayItem
 import com.example.model.TurntableStyle
+import com.example.ui.components.HypicBottomBar
 import com.example.ui.components.InteractiveTimelinePanel
 import com.example.ui.components.ModulationBindingDialog
 import com.example.ui.sheets.AudioToolSheet
@@ -118,6 +127,8 @@ import com.example.ui.sheets.LayersToolSheet
 import com.example.ui.sheets.LyricsToolSheet
 import com.example.ui.sheets.MediaToolSheet
 import com.example.ui.sheets.SpectrumToolSheet
+import com.example.ui.sheets.StickerToolSheet
+import com.example.ui.sheets.TextOverlayToolSheet
 import com.example.ui.sheets.WidgetsToolSheet
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -137,6 +148,10 @@ fun StudioEditorScreen(
     exportJobs: List<ExportJob> = emptyList(),
     dspBypass: Boolean = false,
     isDspActive: Boolean = false,
+    previewQuality: PreviewQuality = PreviewQuality.FULL,
+    whisperModelInfo: WhisperModelInfo? = null,
+    isGeneratingLyrics: Boolean = false,
+    onCyclePreviewQuality: () -> Unit = {},
     onToggleDspBypass: () -> Unit = {},
     onBack: () -> Unit,
     onUpdateProject: (SonoraProject) -> Unit,
@@ -154,6 +169,11 @@ fun StudioEditorScreen(
     onImportAudioFile: () -> Unit,
     onImportLrcFile: () -> Unit,
     onExportLrcFile: () -> Unit = {},
+    onExportEnhancedLrc: () -> Unit = {},
+    onOpenTapToSync: () -> Unit = {},
+    onImportWhisperJson: () -> Unit = {},
+    onSelectWhisperModel: () -> Unit = {},
+    onAlignWordsOffline: () -> Unit = {},
     onSaveTemplate: () -> Unit,
     onSaveModulation: (ModulationBinding) -> Unit,
     onRemoveModulation: (ModTarget) -> Unit,
@@ -167,9 +187,25 @@ fun StudioEditorScreen(
     onDeleteKeyframe: (String) -> Unit = {},
     onUpdateLyricLine: (String, String, Long) -> Unit = { _, _, _ -> },
     onDeleteLyricLine: (String) -> Unit = {},
+    gifSearchState: GifSearchState = GifSearchState.Idle,
+    gifCaching: Boolean = false,
+    onAddTextOverlay: () -> TextOverlayItem? = { null },
+    onUpdateTextOverlay: (TextOverlayItem) -> Unit = {},
+    onDeleteTextOverlay: (String) -> Unit = {},
+    onAddEmojiSticker: (String) -> StickerOverlayItem? = { null },
+    onLoadTrendingGifs: () -> Unit = {},
+    onSearchGifs: (String) -> Unit = {},
+    onSelectGif: (GifStickerResult, (String) -> Unit) -> Unit = { _, _ -> },
+    onImportLocalSticker: () -> Unit = {},
+    onUpdateSticker: (StickerOverlayItem) -> Unit = {},
+    onDeleteSticker: (String) -> Unit = {},
 ) {
     val activeExportCount = remember(exportJobs) { exportJobs.count { it.isActive } }
     var activeTool by remember { mutableStateOf<StudioTool?>(null) }
+    var mobileCategory by remember { mutableStateOf(StudioTool.SPECTRUM) }
+    var externalSubToolId by remember { mutableStateOf<String?>(null) }
+    var selectedTextId by remember { mutableStateOf<String?>(null) }
+    var selectedStickerId by remember { mutableStateOf<String?>(null) }
     var activeLayerIndex by remember { mutableIntStateOf(0) }
     var selectedElement by remember { mutableStateOf<CanvasSelection>(CanvasSelection.None) }
     var timelineExpanded by remember { mutableStateOf(false) }
@@ -234,6 +270,14 @@ fun StudioEditorScreen(
                 val remaining = project.spectrumLayers.filterNot { it.id == selection.layerId }
                 onUpdateProject(project.copy(spectrumLayers = remaining))
                 activeLayerIndex = activeLayerIndex.coerceIn(0, (remaining.size - 1).coerceAtLeast(0))
+            }
+            is CanvasSelection.TextOverlay -> {
+                onDeleteTextOverlay(selection.id)
+                if (selectedTextId == selection.id) selectedTextId = null
+            }
+            is CanvasSelection.Sticker -> {
+                onDeleteSticker(selection.id)
+                if (selectedStickerId == selection.id) selectedStickerId = null
             }
             CanvasSelection.None -> Unit
         }
@@ -415,6 +459,40 @@ fun StudioEditorScreen(
                     onPickBackgroundPhoto = onPickBackgroundPhoto,
                     onPickCoverPhoto = onPickCoverPhoto,
                 )
+                StudioTool.TEXT -> TextOverlayToolSheet(
+                    project = project,
+                    selectedTextId = selectedTextId,
+                    onSelectText = { selectedTextId = it },
+                    onAddText = {
+                        val added = onAddTextOverlay()
+                        if (added != null) selectedTextId = added.id
+                    },
+                    onUpdateText = onUpdateTextOverlay,
+                    onDeleteText = { id ->
+                        onDeleteTextOverlay(id)
+                        if (selectedTextId == id) selectedTextId = null
+                    },
+                )
+                StudioTool.STICKERS -> StickerToolSheet(
+                    project = project,
+                    selectedStickerId = selectedStickerId,
+                    gifState = gifSearchState,
+                    gifCaching = gifCaching,
+                    onSelectSticker = { selectedStickerId = it },
+                    onAddEmoji = { emoji ->
+                        val added = onAddEmojiSticker(emoji)
+                        if (added != null) selectedStickerId = added.id
+                    },
+                    onLoadTrendingGifs = onLoadTrendingGifs,
+                    onSearchGifs = onSearchGifs,
+                    onSelectGif = { gif -> onSelectGif(gif) { selectedStickerId = it } },
+                    onImportLocalSticker = onImportLocalSticker,
+                    onUpdateSticker = onUpdateSticker,
+                    onDeleteSticker = { id ->
+                        onDeleteSticker(id)
+                        if (selectedStickerId == id) selectedStickerId = null
+                    },
+                )
                 StudioTool.SPECTRUM -> SpectrumToolSheet(
                     project = project,
                     activeLayerIndex = activeLayerIndex,
@@ -433,9 +511,16 @@ fun StudioEditorScreen(
                     positionMs = displayPositionMs,
                     isPlaying = isPlaying,
                     hapticsEnabled = hapticsEnabled,
+                    whisperModelInfo = whisperModelInfo,
+                    isGeneratingLyrics = isGeneratingLyrics,
                     onTogglePlay = onTogglePlay,
                     onImportLrcFile = onImportLrcFile,
                     onExportLrcFile = onExportLrcFile,
+                    onExportEnhancedLrc = onExportEnhancedLrc,
+                    onOpenTapToSync = onOpenTapToSync,
+                    onImportWhisperJson = onImportWhisperJson,
+                    onSelectWhisperModel = onSelectWhisperModel,
+                    onAlignWordsOffline = onAlignWordsOffline,
                     onUpdate = onUpdateProject,
                     onAutoSyncLyrics = onAutoSyncLyrics,
                     onGenerateSectionLyrics = onGenerateSectionLyrics,
@@ -484,12 +569,27 @@ fun StudioEditorScreen(
                         showSafeZones = showSafeZones,
                         interactive = true,
                         hapticsEnabled = hapticsEnabled,
+                        previewQuality = previewQuality,
+                        isPlaying = isPlaying,
                         selectedElement = selectedElement,
                         onSelectElement = { sel ->
                             selectedElement = sel
-                            if (sel is CanvasSelection.Spectrum) {
-                                val idx = project.spectrumLayers.indexOfFirst { it.id == sel.layerId }
-                                if (idx >= 0) activeLayerIndex = idx
+                            when (sel) {
+                                is CanvasSelection.Spectrum -> {
+                                    val idx = project.spectrumLayers.indexOfFirst { it.id == sel.layerId }
+                                    if (idx >= 0) activeLayerIndex = idx
+                                }
+                                is CanvasSelection.TextOverlay -> {
+                                    selectedTextId = sel.id
+                                    mobileCategory = StudioTool.TEXT
+                                    externalSubToolId = "text_edit"
+                                }
+                                is CanvasSelection.Sticker -> {
+                                    selectedStickerId = sel.id
+                                    mobileCategory = StudioTool.STICKERS
+                                    externalSubToolId = "stk_size"
+                                }
+                                else -> Unit
                             }
                         },
                         onUpdateProject = onUpdateProject,
@@ -507,6 +607,27 @@ fun StudioEditorScreen(
                             .background(SonoraColors.BgGlass)
                             .border(1.dp, SonoraColors.BorderHairline, CircleShape),
                     ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .clickable(onClick = onCyclePreviewQuality)
+                                .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                                .testTag("preview_quality_pill"),
+                        ) {
+                            Text(
+                                text = previewQuality.label.uppercase(),
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 9.sp,
+                                color = when (previewQuality) {
+                                    PreviewQuality.FULL -> SonoraColors.AccentReactive
+                                    PreviewQuality.HALF -> SonoraColors.StatusWarning
+                                    PreviewQuality.DRAFT -> SonoraColors.TextSecondary
+                                },
+                            )
+                        }
                         IconButton(onClick = { showSafeZones = !showSafeZones }) {
                             Icon(
                                 Icons.Rounded.CropFree,
@@ -679,6 +800,8 @@ fun StudioEditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             ToolRailItem(StudioTool.MEDIA, Icons.Outlined.PhotoLibrary, inspectorTool) { activeTool = it }
+                            ToolRailItem(StudioTool.TEXT, Icons.Outlined.TextFields, inspectorTool) { activeTool = it }
+                            ToolRailItem(StudioTool.STICKERS, Icons.Outlined.EmojiEmotions, inspectorTool) { activeTool = it }
                             ToolRailItem(StudioTool.SPECTRUM, Icons.Outlined.GraphicEq, inspectorTool) { activeTool = it }
                             ToolRailItem(StudioTool.FX, Icons.Outlined.AutoAwesome, inspectorTool) { activeTool = it }
                             ToolRailItem(StudioTool.LYRICS, Icons.Outlined.Subtitles, inspectorTool) { activeTool = it }
@@ -727,77 +850,83 @@ fun StudioEditorScreen(
                             .weight(1f),
                     )
 
-                    // ZONE 4A: Collapsible Contextual Property Sheet
-                    AnimatedVisibility(
-                        visible = !fullscreenPreview && activeTool != null,
-                        enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 380f)) + fadeIn(),
-                        exit = shrinkVertically(spring(dampingRatio = 0.85f, stiffness = 380f)) + fadeOut(),
-                    ) {
-                        activeTool?.let { tool ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 320.dp)
-                                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                                    .background(SonoraColors.BgElevated)
-                                    .border(
-                                        width = 1.dp,
-                                        color = SonoraColors.BorderHairline,
-                                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                                    ),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 16.dp, end = 4.dp, top = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = tool.label,
-                                        fontFamily = InterFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp,
-                                        color = SonoraColors.TextPrimary,
-                                    )
-                                    IconButton(onClick = { activeTool = null }) {
-                                        Icon(Icons.Rounded.Close, "Close panel", tint = SonoraColors.TextSecondary, modifier = Modifier.size(18.dp))
-                                    }
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(horizontal = 16.dp)
-                                        .padding(bottom = 16.dp),
-                                ) {
-                                    RenderToolSheetContent(tool)
-                                }
-                            }
-                        }
-                    }
-
-                    // ZONE 4B: Bottom Icon Rail (64dp)
+                    // Mobile ONLY (< 600dp): Hypic-style dual-tier sub-category bottom bar
                     if (!fullscreenPreview) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                                .background(SonoraColors.BgSurface)
-                                .border(0.5.dp, SonoraColors.BorderHairline)
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            ToolRailItem(StudioTool.MEDIA, Icons.Outlined.PhotoLibrary, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.SPECTRUM, Icons.Outlined.GraphicEq, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.FX, Icons.Outlined.AutoAwesome, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.LYRICS, Icons.Outlined.Subtitles, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.WIDGETS, Icons.Outlined.Widgets, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.AUDIO, Icons.Outlined.MusicNote, activeTool) { activeTool = if (activeTool == it) null else it }
-                            ToolRailItem(StudioTool.LAYERS, Icons.Outlined.Layers, activeTool) { activeTool = if (activeTool == it) null else it }
-                        }
+                        HypicBottomBar(
+                            project = project,
+                            activeCategory = mobileCategory,
+                            onSelectCategory = { mobileCategory = it },
+                            activeLayerIndex = activeLayerIndex,
+                            onSelectLayerIndex = { activeLayerIndex = it },
+                            selectedTextId = selectedTextId,
+                            onSelectTextId = { selectedTextId = it },
+                            selectedStickerId = selectedStickerId,
+                            onSelectStickerId = { selectedStickerId = it },
+                            gifState = gifSearchState,
+                            gifCaching = gifCaching,
+                            positionMs = displayPositionMs,
+                            isPlaying = isPlaying,
+                            hapticsEnabled = hapticsEnabled,
+                            dspBypass = dspBypass,
+                            isDspActive = isDspActive,
+                            whisperModelInfo = whisperModelInfo,
+                            isGeneratingLyrics = isGeneratingLyrics,
+                            onUpdateProject = onUpdateProject,
+                            onPickBackgroundPhoto = onPickBackgroundPhoto,
+                            onPickCoverPhoto = onPickCoverPhoto,
+                            onAddText = {
+                                val added = onAddTextOverlay()
+                                if (added != null) {
+                                    selectedTextId = added.id
+                                    selectedElement = CanvasSelection.TextOverlay(added.id)
+                                }
+                            },
+                            onUpdateText = onUpdateTextOverlay,
+                            onDeleteText = { id ->
+                                onDeleteTextOverlay(id)
+                                if (selectedTextId == id) selectedTextId = null
+                            },
+                            onAddEmoji = { emoji ->
+                                val added = onAddEmojiSticker(emoji)
+                                if (added != null) {
+                                    selectedStickerId = added.id
+                                    selectedElement = CanvasSelection.Sticker(added.id)
+                                }
+                            },
+                            onLoadTrendingGifs = onLoadTrendingGifs,
+                            onSearchGifs = onSearchGifs,
+                            onSelectGif = { gif ->
+                                onSelectGif(gif) { id ->
+                                    selectedStickerId = id
+                                    selectedElement = CanvasSelection.Sticker(id)
+                                }
+                            },
+                            onImportLocalSticker = onImportLocalSticker,
+                            onUpdateSticker = onUpdateSticker,
+                            onDeleteSticker = { id ->
+                                onDeleteSticker(id)
+                                if (selectedStickerId == id) selectedStickerId = null
+                            },
+                            onOpenModulation = { modDialogTarget = it },
+                            onAutoExtractPalette = onAutoExtractPalette,
+                            onTogglePlay = onTogglePlay,
+                            onImportAudioFile = onImportAudioFile,
+                            onImportLrcFile = onImportLrcFile,
+                            onExportLrcFile = onExportLrcFile,
+                            onExportEnhancedLrc = onExportEnhancedLrc,
+                            onOpenTapToSync = onOpenTapToSync,
+                            onImportWhisperJson = onImportWhisperJson,
+                            onSelectWhisperModel = onSelectWhisperModel,
+                            onAlignWordsOffline = onAlignWordsOffline,
+                            onAutoSyncLyrics = onAutoSyncLyrics,
+                            onGenerateSectionLyrics = onGenerateSectionLyrics,
+                            onSpreadLyricsEvenly = onSpreadLyricsEvenly,
+                            onShiftAllLyrics = onShiftAllLyrics,
+                            onSaveTemplate = onSaveTemplate,
+                            onToggleDspBypass = onToggleDspBypass,
+                            externalOpenSubToolId = externalSubToolId,
+                            onExternalSubToolConsumed = { externalSubToolId = null },
+                        )
                     }
                 }
             }

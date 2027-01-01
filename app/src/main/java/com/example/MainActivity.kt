@@ -36,6 +36,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.audio.configureAppCheck
 import com.example.export.ExportForegroundService
 import com.example.model.DEFAULT_NIGHT_RADIO_DURATION_MS
 import com.example.model.ExportJob
@@ -46,6 +47,7 @@ import com.example.ui.screens.StudioEditorScreen
 import com.example.ui.sheets.ExportModalSheet
 import com.example.ui.sheets.ExportQueueSheet
 import com.example.ui.sheets.SettingsDialog
+import com.example.ui.sheets.TapToSyncSheet
 import com.example.ui.sheets.TemplateGallerySheet
 import com.example.ui.theme.SonoraColors
 import com.example.ui.theme.SonoraStudioTheme
@@ -60,6 +62,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure App Check with launch intent before UI, ViewModels, or Firebase calls
+        configureAppCheck(this, intent)
         if (intent?.getBooleanExtra(ExportForegroundService.EXTRA_OPEN_QUEUE, false) == true) {
             openQueueTrigger++
             intent.removeExtra(ExportForegroundService.EXTRA_OPEN_QUEUE)
@@ -111,11 +115,18 @@ fun SonoraApp(
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
     val dspBypass by vm.dspBypass.collectAsStateWithLifecycle()
     val isDspActive by vm.isDspActive.collectAsStateWithLifecycle()
+    val whisperModelInfo by vm.whisperModelInfo.collectAsStateWithLifecycle()
+    val previewQuality by vm.previewQuality.collectAsStateWithLifecycle()
+    val gifSearchState by vm.gifSearchState.collectAsStateWithLifecycle()
+    val gifCaching by vm.gifCaching.collectAsStateWithLifecycle()
+    val isGeneratingLyrics by vm.isGeneratingLyrics.collectAsStateWithLifecycle()
 
     var showSettings by remember { mutableStateOf(false) }
     var showExportModal by remember { mutableStateOf(false) }
     var showExportQueue by remember { mutableStateOf(false) }
     var showTemplateGallery by remember { mutableStateOf(false) }
+    var showTapToSync by remember { mutableStateOf(false) }
+    var pendingEnhancedLrc by remember { mutableStateOf(false) }
     var pendingOpenQueueOnEnqueue by remember { mutableStateOf(true) }
     var pendingBundleProject by remember { mutableStateOf<SonoraProject?>(null) }
     var pendingTemplateExport by remember { mutableStateOf<TemplatePreset?>(null) }
@@ -128,12 +139,16 @@ fun SonoraApp(
 
     // Zero-permission Android Photo Pickers (Play Policy Compliant)
     val bgPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> uri?.let { vm.importBackgroundUri(it) } }
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 15),
+    ) { uris -> if (uris.isNotEmpty()) vm.addBackgroundMediaUris(uris) }
 
     val coverPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri -> uri?.let { vm.importCoverUri(it) } }
+
+    val stickerPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri -> uri?.let { vm.importLocalStickerUri(it) } }
 
     // SAF OpenDocument launchers for Audio & LRC/SRT
     val audioPicker = rememberLauncherForActivityResult(
@@ -149,7 +164,15 @@ fun SonoraApp(
 
     val lyricsPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
-    ) { uri -> uri?.let { vm.importLyricsUri(it) } }
+    ) { uri -> uri?.let { vm.importWhisperOrLyricsUri(it) } }
+
+    val whisperJsonPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri -> uri?.let { vm.importWhisperOrLyricsUri(it) } }
+
+    val whisperModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri -> uri?.let { vm.inspectWhisperModelUri(it) } }
 
     // SAF CreateDocument for portable .sonora manifest export
     val bundleExporter = rememberLauncherForActivityResult(
@@ -207,7 +230,7 @@ fun SonoraApp(
         }
     }
 
-    // SAF CreateDocument for portable .lrc lyric export
+    // SAF CreateDocument for portable .lrc / enhanced word-level .lrc lyric export
     val lrcExporter = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
@@ -215,13 +238,15 @@ fun SonoraApp(
         if (uri != null && target != null) {
             runCatching {
                 context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
-                    it.write(vm.exportLyricsAsLrc(target))
+                    it.write(vm.exportLyricsAsLrc(target, enhancedWords = pendingEnhancedLrc))
                 }
-                vm.showToast("Exported lyrics for \"${target.name}\"")
+                val kind = if (pendingEnhancedLrc) "enhanced word-level .lrc" else ".lrc"
+                vm.showToast("Exported $kind for \"${target.name}\"")
             }.onFailure {
                 vm.showToast("Could not export .lrc file")
             }
         }
+        pendingEnhancedLrc = false
     }
 
     // Notification permission for Android 13+ background export status notification
@@ -342,6 +367,10 @@ fun SonoraApp(
                         exportJobs = exportJobs,
                         dspBypass = dspBypass,
                         isDspActive = isDspActive,
+                        previewQuality = previewQuality,
+                        whisperModelInfo = whisperModelInfo,
+                        isGeneratingLyrics = isGeneratingLyrics,
+                        onCyclePreviewQuality = vm::cyclePreviewQuality,
                         onToggleDspBypass = vm::toggleDspBypass,
                         onBack = {
                             vm.pauseAudio()
@@ -359,7 +388,7 @@ fun SonoraApp(
                         onOpenExportQueue = { showExportQueue = true },
                         onPickBackgroundPhoto = {
                             bgPhotoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                             )
                         },
                         onPickCoverPhoto = {
@@ -371,14 +400,33 @@ fun SonoraApp(
                             audioPicker.launch(arrayOf("audio/*"))
                         },
                         onImportLrcFile = {
-                            lyricsPicker.launch(arrayOf("text/*", "application/octet-stream"))
+                            lyricsPicker.launch(arrayOf("text/*", "application/json", "application/octet-stream"))
                         },
                         onExportLrcFile = {
                             if (proj.lyrics.lines.isEmpty()) {
                                 vm.showToast("No lyric lines to export yet")
                             } else {
+                                pendingEnhancedLrc = false
                                 lrcExporter.launch("${proj.name.replace(' ', '_')}.lrc")
                             }
+                        },
+                        onExportEnhancedLrc = {
+                            if (proj.lyrics.lines.isEmpty()) {
+                                vm.showToast("No lyric lines to export yet")
+                            } else {
+                                pendingEnhancedLrc = true
+                                lrcExporter.launch("${proj.name.replace(' ', '_')}_words.lrc")
+                            }
+                        },
+                        onOpenTapToSync = { showTapToSync = true },
+                        onImportWhisperJson = {
+                            whisperJsonPicker.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
+                        },
+                        onSelectWhisperModel = {
+                            whisperModelPicker.launch(arrayOf("application/octet-stream", "*/*"))
+                        },
+                        onAlignWordsOffline = {
+                            vm.alignLyricsWithWordSync(retimeLines = false)
                         },
                         onSaveTemplate = vm::saveCurrentAsTemplate,
                         onSaveModulation = vm::saveModulation,
@@ -393,6 +441,22 @@ fun SonoraApp(
                         onDeleteKeyframe = vm::deleteKeyframe,
                         onUpdateLyricLine = vm::updateLyricLine,
                         onDeleteLyricLine = vm::deleteLyricLine,
+                        gifSearchState = gifSearchState,
+                        gifCaching = gifCaching,
+                        onAddTextOverlay = vm::addTextOverlay,
+                        onUpdateTextOverlay = vm::updateTextOverlay,
+                        onDeleteTextOverlay = vm::deleteTextOverlay,
+                        onAddEmojiSticker = vm::addEmojiSticker,
+                        onLoadTrendingGifs = vm::loadTrendingGifs,
+                        onSearchGifs = vm::searchGifs,
+                        onSelectGif = vm::addStickerFromGif,
+                        onImportLocalSticker = {
+                            stickerPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onUpdateSticker = vm::updateSticker,
+                        onDeleteSticker = vm::deleteSticker,
                     )
                 }
             }
@@ -471,5 +535,30 @@ fun SonoraApp(
             },
             onDismiss = { showTemplateGallery = false },
         )
+    }
+
+    if (showTapToSync) {
+        val currentProj = activeProject
+        if (currentProj != null) {
+            TapToSyncSheet(
+                project = currentProj,
+                positionMs = positionMs,
+                isPlaying = isPlaying,
+                hapticsEnabled = preferences.hapticsEnabled,
+                onTogglePlay = vm::togglePlay,
+                onSeek = vm::seekTo,
+                onUpdateLyricsLines = vm::updateLyricsLines,
+                onUpdateTrim = { startMs, endMs ->
+                    vm.updateActiveProject(
+                        currentProj.copy(
+                            audio = currentProj.audio.copy(trimStartMs = startMs, trimEndMs = endMs),
+                        ),
+                    )
+                },
+                onUpdateSpeed = vm::updatePlaybackSpeed,
+                onAlignWordsOffline = { vm.alignLyricsWithWordSync(retimeLines = false) },
+                onDismiss = { showTapToSync = false },
+            )
+        }
     }
 }

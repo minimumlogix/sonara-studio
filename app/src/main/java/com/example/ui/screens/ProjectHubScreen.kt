@@ -34,7 +34,6 @@ import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
@@ -217,36 +216,6 @@ fun ProjectHubScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Offline Mode Privacy Shield Badge
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(SonoraColors.BgElevated)
-                                .border(1.dp, SonoraColors.BorderHairline, CircleShape)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(SonoraColors.StatusOffline),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Outlined.Shield,
-                                contentDescription = "Offline mode active",
-                                tint = SonoraColors.StatusOffline,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Offline",
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 10.sp,
-                                color = SonoraColors.TextSecondary,
-                            )
-                        }
                         IconButton(
                             onClick = onImportBundle,
                             modifier = Modifier.testTag("hub_import_bundle_button"),
@@ -514,7 +483,7 @@ fun ProjectHubScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Choose a Quick Start preset above to launch your first offline spectrum video.",
+                            text = "Choose a Quick Start preset above to create your first spectrum video.",
                             fontSize = 12.sp,
                             color = SonoraColors.TextSecondary,
                         )

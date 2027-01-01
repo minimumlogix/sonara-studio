@@ -137,6 +137,8 @@ enum class BundledAsset(val id: String, val label: String, val category: String,
 
 enum class StudioTool(val label: String) {
     MEDIA("Media"),
+    TEXT("Text"),
+    STICKERS("Stickers"),
     SPECTRUM("Spectrum"),
     FX("FX"),
     LYRICS("Lyrics"),
@@ -178,10 +180,37 @@ data class SpectrumLayer(
     val reactivity: Float = 0.85f,
 )
 
+enum class BackgroundMediaKind(val label: String) {
+    IMAGE("Image"),
+    GIF("GIF"),
+    VIDEO("Video"),
+}
+
+enum class BackgroundTransition(val label: String) {
+    NONE("Cut"),
+    CROSSFADE("Crossfade"),
+    ZOOM_FADE("Zoom Fade"),
+    SLIDE_LEFT("Slide"),
+}
+
+data class BackgroundClip(
+    val id: String = UUID.randomUUID().toString(),
+    val uri: String, // content://, file://, or asset://<BundledAsset.id>
+    val kind: BackgroundMediaKind = BackgroundMediaKind.IMAGE,
+    val durationMs: Long = 5000L, // Display duration on background layer (auto-probed for video)
+    val muted: Boolean = true, // Video audio muted by default
+    val volume: Float = 0f,
+    val label: String = "Clip",
+)
+
 data class MediaSettings(
     val backgroundAssetId: String = BundledAsset.OBSIDIAN_AURORA.id,
     val customBackgroundUri: String? = null,
     val backgroundHidden: Boolean = false,
+    val backgroundClips: List<BackgroundClip> = emptyList(),
+    val backgroundLoopEnabled: Boolean = true,
+    val backgroundLoopTransition: BackgroundTransition = BackgroundTransition.CROSSFADE,
+    val backgroundTransitionMs: Long = 600L,
     val coverAssetId: String = BundledAsset.LOFI_VINYL.id,
     val customCoverUri: String? = null,
     val showCoverFrame: Boolean = true,
@@ -217,10 +246,17 @@ data class FxSettings(
     val customLutName: String? = null,
 )
 
+data class LyricWord(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+)
+
 data class LyricLine(
     val id: String = UUID.randomUUID().toString(),
     val timestampMs: Long,
     val text: String,
+    val words: List<LyricWord> = emptyList(),
 )
 
 data class LyricSettings(
@@ -236,6 +272,7 @@ data class LyricSettings(
     val textColorHex: Long = 0xFFF4F6FA,
     val highlightColorHex: Long = 0xFF00E5C3,
     val dropShadow: Boolean = true,
+    val wordLevelKaraoke: Boolean = true,
 )
 
 const val DEFAULT_NIGHT_RADIO_URI = "raw://night_radio"
@@ -284,6 +321,37 @@ data class Keyframe(
     val easing: KeyframeEasing = KeyframeEasing.EASE_IN_OUT,
 )
 
+data class TextOverlayItem(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String = "Your Text",
+    val font: LyricFontChoice = LyricFontChoice.SPACE_GROTESK,
+    val fontSizeSp: Float = 26f,
+    val colorHex: Long = 0xFFF4F6FA,
+    val bgPill: Boolean = false,
+    val bgColorHex: Long = 0xCC111319,
+    val bold: Boolean = true,
+    val letterSpacing: Float = 0.02f,
+    val offsetX: Float = 0f, // -0.45..0.45
+    val offsetY: Float = -0.14f, // -0.45..0.45
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+    val shadow: Boolean = true,
+)
+
+enum class StickerKind { EMOJI, GIF_URL, LOCAL_URI }
+
+data class StickerOverlayItem(
+    val id: String = UUID.randomUUID().toString(),
+    val kind: StickerKind = StickerKind.EMOJI,
+    val value: String,
+    val label: String = "",
+    val scale: Float = 1.0f, // 0.3..3.0
+    val offsetX: Float = 0.22f, // -0.45..0.45
+    val offsetY: Float = -0.18f, // -0.45..0.45
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+)
+
 data class SonoraProject(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "Untitled Session",
@@ -296,6 +364,8 @@ data class SonoraProject(
     val lyrics: LyricSettings = LyricSettings(),
     val widgets: WidgetSettings = WidgetSettings(),
     val audio: AudioSettings = AudioSettings(),
+    val textOverlays: List<TextOverlayItem> = emptyList(),
+    val stickers: List<StickerOverlayItem> = emptyList(),
     val modulations: List<ModulationBinding> = defaultModulations(),
     val keyframes: List<Keyframe> = listOf(
         Keyframe(timeMs = 0L, property = "Scale", value = 1.0f),
@@ -333,6 +403,25 @@ enum class ExportFormat(val label: String, val extension: String, val mimeType: 
     IMAGE_JPG("Image JPG", "jpg", "image/jpeg", "IMAGE"),
 }
 
+enum class RenderQualityPreset(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+    val defaultShortSide: Int,
+    val defaultFps: Int,
+    val defaultBitrateMbps: Int,
+) {
+    DRAFT("Draft Fast", "FAST", "720p · 24fps · Quick share", 720, 24, 6),
+    BALANCED("Balanced HD", "HD", "1080p · 30fps · Sharp & fast", 1080, 30, 12),
+    STUDIO_MASTER("Studio Master", "PRO", "1080p/4K · 60fps · Max detail", 1080, 60, 20),
+}
+
+enum class PreviewQuality(val label: String, val particleFactor: Float, val grainFactor: Float, val blurScale: Float) {
+    DRAFT("Draft", 0.35f, 0.0f, 0.5f),
+    HALF("Half", 0.65f, 0.45f, 0.78f),
+    FULL("Full", 1.0f, 1.0f, 1.0f),
+}
+
 data class ExportConfig(
     val format: ExportFormat = ExportFormat.VIDEO_MP4,
     val ratios: Set<AspectRatioPreset> = setOf(AspectRatioPreset.RATIO_16_9),
@@ -344,6 +433,8 @@ data class ExportConfig(
     val audioSampleRateHz: Int = 44100,
     val runInBackground: Boolean = true,
     val useTrimRange: Boolean = false,
+    val qualityPreset: RenderQualityPreset = RenderQualityPreset.BALANCED,
+    val preferGpuSurface: Boolean = true,
     val previewDurationSec: Int = (DEFAULT_NIGHT_RADIO_DURATION_MS / 1000L).toInt(),
 )
 

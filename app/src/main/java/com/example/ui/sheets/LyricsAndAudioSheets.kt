@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.audio.WhisperModelInfo
 import com.example.model.EqPresets
 import com.example.model.FadeCurve
 import com.example.model.LrcSrtParser
@@ -87,9 +88,16 @@ fun LyricsToolSheet(
     positionMs: Long,
     isPlaying: Boolean,
     hapticsEnabled: Boolean,
+    whisperModelInfo: WhisperModelInfo? = null,
+    isGeneratingLyrics: Boolean = false,
     onTogglePlay: () -> Unit,
     onImportLrcFile: () -> Unit,
     onExportLrcFile: () -> Unit = {},
+    onExportEnhancedLrc: () -> Unit = {},
+    onOpenTapToSync: () -> Unit = {},
+    onImportWhisperJson: () -> Unit = {},
+    onSelectWhisperModel: () -> Unit = {},
+    onAlignWordsOffline: () -> Unit = {},
     onUpdate: (SonoraProject) -> Unit,
     onAutoSyncLyrics: () -> Unit = {},
     onGenerateSectionLyrics: () -> Unit = {},
@@ -177,6 +185,23 @@ fun LyricsToolSheet(
 
                 // Offline Auto Lyrics & Sync Quick Strip
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item(key = "open_tap_sync_pill") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SonoraColors.AccentPrimarySoft)
+                                .border(1.dp, SonoraColors.AccentPrimary.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenTapToSync)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("lyrics_open_tap_sync_pill"),
+                        ) {
+                            Icon(Icons.Rounded.TouchApp, null, tint = SonoraColors.AccentPrimary, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Tap-to-Sync", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = SonoraColors.TextPrimary)
+                        }
+                    }
                     item(key = "auto_sync_vocal") {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -202,13 +227,17 @@ fun LyricsToolSheet(
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(SonoraColors.BgSurface)
                                 .border(1.dp, SonoraColors.BorderHairline, RoundedCornerShape(8.dp))
-                                .clickable(onClick = onGenerateSectionLyrics)
+                                .clickable(enabled = !isGeneratingLyrics, onClick = onGenerateSectionLyrics)
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                                 .testTag("lyrics_gen_sections_button"),
                         ) {
-                            Icon(Icons.Outlined.AutoAwesome, null, tint = SonoraColors.AccentPrimary, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Outlined.AutoAwesome, null, tint = SonoraColors.AccentReactive, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Auto Generate", fontSize = 11.sp, color = SonoraColors.TextPrimary)
+                            Text(
+                                text = if (isGeneratingLyrics) "Transcribing..." else "Auto Lyrics",
+                                fontSize = 11.sp,
+                                color = if (isGeneratingLyrics) SonoraColors.AccentReactive else SonoraColors.TextPrimary,
+                            )
                         }
                     }
                     item(key = "spread_even") {
@@ -219,6 +248,14 @@ fun LyricsToolSheet(
                         )
                     }
                     if (lrc.lines.isNotEmpty()) {
+                        item(key = "word_align_offline") {
+                            SelectablePill(
+                                label = "Word Align",
+                                selected = false,
+                                accent = SonoraColors.AccentPrimary,
+                                onClick = onAlignWordsOffline,
+                            )
+                        }
                         item(key = "export_lrc") {
                             SelectablePill(
                                 label = "Export .LRC",
@@ -227,7 +264,73 @@ fun LyricsToolSheet(
                                 onClick = onExportLrcFile,
                             )
                         }
+                        item(key = "export_enhanced_lrc") {
+                            SelectablePill(
+                                label = "Word .LRC",
+                                selected = false,
+                                accent = SonoraColors.AccentPrimary,
+                                onClick = onExportEnhancedLrc,
+                            )
+                        }
                     }
+                }
+
+                // Auto Lyrics & Open-Source Whisper Bridge Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SonoraColors.BgSurface)
+                        .border(1.dp, SonoraColors.BorderHairline, RoundedCornerShape(12.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Whisper Auto Lyrics",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            color = SonoraColors.TextPrimary,
+                        )
+                        Text(
+                            text = whisperModelInfo?.modelTier?.uppercase() ?: "READY",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 9.sp,
+                            color = if (whisperModelInfo?.isValidGgmlHeader == true) SonoraColors.AccentReactive else SonoraColors.TextMuted,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = onImportWhisperJson,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("lyrics_import_whisper_json"),
+                        ) {
+                            Text("Import .JSON", fontSize = 10.sp, color = SonoraColors.AccentReactive, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onSelectWhisperModel,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("lyrics_load_whisper_bin"),
+                        ) {
+                            Text("Load .BIN Model", fontSize = 10.sp, color = SonoraColors.TextPrimary, maxLines = 1)
+                        }
+                    }
+                    Text(
+                        text = whisperModelInfo?.statusNote
+                            ?: "Supports openai-whisper, whisper.cpp --output-json-full & Enhanced .LRC word timestamps. Vocal-Band Align runs 100% locally.",
+                        fontSize = 10.sp,
+                        color = if (whisperModelInfo != null && !whisperModelInfo.isValidGgmlHeader) SonoraColors.StatusWarning else SonoraColors.TextMuted,
+                        lineHeight = 13.sp,
+                    )
                 }
 
                 // Structured Per-Line Lyric Rows (timestamp is an interactive UI pill, NOT literal text!)
@@ -419,6 +522,28 @@ fun LyricsToolSheet(
                     }
                 }
 
+                // Prominent launcher into dedicated full-height Tap-to-Sync Studio
+                Button(
+                    onClick = onOpenTapToSync,
+                    colors = ButtonDefaults.buttonColors(containerColor = SonoraColors.AccentPrimarySoft),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_tap_sync_studio_button"),
+                ) {
+                    Icon(Icons.Rounded.TouchApp, null, tint = SonoraColors.AccentReactive, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Open Tap-to-Sync Studio (Waveform + Word Mode)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SonoraColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 // Giant tactile TAP LINE trigger
                 Button(
                     onClick = {
@@ -496,13 +621,18 @@ fun LyricsToolSheet(
                     }
                     Button(
                         onClick = onGenerateSectionLyrics,
+                        enabled = !isGeneratingLyrics,
                         colors = ButtonDefaults.buttonColors(containerColor = SonoraColors.BgElevatedHigh),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Outlined.AutoAwesome, null, tint = SonoraColors.AccentPrimary, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Outlined.AutoAwesome, null, tint = SonoraColors.AccentReactive, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text("Generate Cues", fontSize = 11.sp, color = SonoraColors.TextPrimary)
+                        Text(
+                            text = if (isGeneratingLyrics) "Transcribing..." else "Auto Lyrics",
+                            fontSize = 11.sp,
+                            color = SonoraColors.TextPrimary,
+                        )
                     }
                 }
                 Row(
@@ -624,6 +754,22 @@ fun LyricsToolSheet(
                     }
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Word-Level Karaoke Sweep", fontSize = 13.sp, color = SonoraColors.TextPrimary)
+                        Text("Smooth word-by-word highlight & subtle active pop", fontSize = 10.sp, color = SonoraColors.TextMuted)
+                    }
+                    Switch(
+                        checked = lrc.wordLevelKaraoke,
+                        onCheckedChange = { onUpdate(project.copy(lyrics = lrc.copy(wordLevelKaraoke = it))) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = SonoraColors.AccentReactive),
+                        modifier = Modifier.testTag("lyrics_word_karaoke_switch"),
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -752,7 +898,7 @@ fun AudioToolSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${formatTimecode(a.durationMs)} • Offline PCM/ID3",
+                        text = "${formatTimecode(a.durationMs)} • Local PCM/ID3",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 10.sp,
                         color = SonoraColors.TextMuted,

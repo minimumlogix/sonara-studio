@@ -1,13 +1,21 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio.AiLyricsTranscriber
 import com.example.audio.AudioEngine
 import com.example.audio.ColorExtractor
 import com.example.audio.FftSnapshot
+import com.example.audio.LyricsTranscriptionResult
+import com.example.audio.WhisperModelInfo
+import com.example.audio.WordSyncAligner
+import com.example.data.GifLibraryClient
+import com.example.data.GifSearchState
+import com.example.data.GifStickerResult
 import com.example.data.ImportedBundleResult
 import com.example.data.ProjectCodec
 import com.example.data.SonoraDatabase
@@ -15,6 +23,8 @@ import com.example.data.SonoraRepository
 import com.example.data.StudioPreferences
 import com.example.export.ExportForegroundService
 import com.example.model.AspectRatioPreset
+import com.example.model.BackgroundClip
+import com.example.model.BackgroundMediaKind
 import com.example.model.BundledAsset
 import com.example.model.ExportConfig
 import com.example.model.ExportFormat
@@ -36,11 +46,15 @@ import com.example.model.MediaSettings
 import com.example.model.ModTarget
 import com.example.model.ModulationBinding
 import com.example.model.ParticleType
+import com.example.model.PreviewQuality
 import com.example.model.ProgressBarStyle
 import com.example.model.SonoraProject
 import com.example.model.SpectrumLayer
 import com.example.model.SpectrumType
+import com.example.model.StickerKind
+import com.example.model.StickerOverlayItem
 import com.example.model.TemplatePreset
+import com.example.model.TextOverlayItem
 import com.example.model.TurntableStyle
 import com.example.model.WidgetSettings
 import com.example.ui.screens.QuickStartKind
@@ -84,6 +98,21 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _dspBypass = MutableStateFlow(false)
     val dspBypass: StateFlow<Boolean> = _dspBypass.asStateFlow()
+
+    private val _whisperModelInfo = MutableStateFlow<WhisperModelInfo?>(null)
+    val whisperModelInfo: StateFlow<WhisperModelInfo?> = _whisperModelInfo.asStateFlow()
+
+    private val _previewQuality = MutableStateFlow(PreviewQuality.FULL)
+    val previewQuality: StateFlow<PreviewQuality> = _previewQuality.asStateFlow()
+
+    private val _gifSearchState = MutableStateFlow<GifSearchState>(GifSearchState.Idle)
+    val gifSearchState: StateFlow<GifSearchState> = _gifSearchState.asStateFlow()
+
+    private val _gifCaching = MutableStateFlow(false)
+    val gifCaching: StateFlow<Boolean> = _gifCaching.asStateFlow()
+
+    private val _isGeneratingLyrics = MutableStateFlow(false)
+    val isGeneratingLyrics: StateFlow<Boolean> = _isGeneratingLyrics.asStateFlow()
 
     private val _timeSec = MutableStateFlow(0f)
     val timeSec: StateFlow<Float> = _timeSec.asStateFlow()
@@ -182,6 +211,13 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
         _dspBypass.value = next
         _activeProject.value?.let { audioEngine.updateAudioDsp(it.audio, next) }
         showToast(if (next) "DSP bypassed (dry preview)" else "DSP live processing active")
+    }
+
+    fun cyclePreviewQuality() {
+        val values = PreviewQuality.entries
+        val next = values[(values.indexOf(_previewQuality.value) + 1) % values.size]
+        _previewQuality.value = next
+        showToast("Preview quality: ${next.label}")
     }
 
     suspend fun createQuickStart(kind: QuickStartKind): SonoraProject {
@@ -391,17 +427,19 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
         updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = proj.lyrics.lines.filterNot { it.id == id })))
     }
 
-    fun exportLyricsAsLrc(project: SonoraProject): String = buildString {
-        appendLine("[ti:${project.widgets.trackTitle}]")
-        appendLine("[ar:${project.widgets.artistName}]")
-        project.lyrics.lines.sortedBy { it.timestampMs }.forEach { line ->
-            val clamped = line.timestampMs.coerceAtLeast(0L)
-            val mins = clamped / 60_000L
-            val secs = (clamped % 60_000L) / 1000L
-            val centi = (clamped % 1000L) / 10L
-            appendLine("[%02d:%02d.%02d]%s".format(mins, secs, centi, line.text))
-        }
+    fun updateLyricsLines(lines: List<LyricLine>) {
+        val proj = _activeProject.value ?: return
+        updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = lines, enabled = lines.isNotEmpty() || proj.lyrics.enabled)))
     }
+
+    fun updatePlaybackSpeed(speed: Float) {
+        val proj = _activeProject.value ?: return
+        val clamped = speed.coerceIn(0.25f, 2.5f)
+        updateActiveProject(proj.copy(audio = proj.audio.copy(speed = clamped)))
+    }
+
+    fun exportLyricsAsLrc(project: SonoraProject, enhancedWords: Boolean = false): String =
+        LrcSrtParser.toLrc(project.lyrics.lines, enhancedWords = enhancedWords)
 
     fun deleteTemplate(template: TemplatePreset) {
         viewModelScope.launch {
@@ -504,9 +542,86 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
     fun previewScrubFft(ms: Long) = audioEngine.previewScrubFft(ms)
 
     fun importBackgroundUri(uri: Uri) {
+        addBackgroundMediaUris(listOf(uri))
+    }
+
+    fun addBackgroundMediaUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         val proj = _activeProject.value ?: return
-        updateActiveProject(proj.copy(media = proj.media.copy(customBackgroundUri = uri.toString())))
-        showToast("Imported background image")
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val newClips = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    runCatching {
+                        val mime = ctx.contentResolver.getType(uri).orEmpty().lowercase()
+                        val displayName = resolveDisplayName(uri) ?: "Clip"
+                        val lowerName = displayName.lowercase()
+                        val kind = when {
+                            mime.startsWith("video/") || lowerName.endsWith(".mp4") || lowerName.endsWith(".mov") || lowerName.endsWith(".webm") -> BackgroundMediaKind.VIDEO
+                            mime == "image/gif" || lowerName.endsWith(".gif") -> BackgroundMediaKind.GIF
+                            else -> BackgroundMediaKind.IMAGE
+                        }
+                        // Copy picked media into app cache/files so background URIs stay readable across restarts & exports
+                        val ext = when (kind) {
+                            BackgroundMediaKind.VIDEO -> lowerName.substringAfterLast('.', "mp4").take(4)
+                            BackgroundMediaKind.GIF -> "gif"
+                            BackgroundMediaKind.IMAGE -> lowerName.substringAfterLast('.', "jpg").take(4)
+                        }
+                        val destDir = java.io.File(ctx.filesDir, "backgrounds").apply { mkdirs() }
+                        val destFile = java.io.File(destDir, "bg_${UUID.randomUUID()}.$ext")
+                        ctx.contentResolver.openInputStream(uri)?.use { input ->
+                            destFile.outputStream().use { out -> input.copyTo(out) }
+                        } ?: return@runCatching null
+                        val localUri = Uri.fromFile(destFile).toString()
+
+                        val durationMs = if (kind == BackgroundMediaKind.VIDEO) {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(destFile.absolutePath)
+                                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    ?.toLongOrNull()
+                                    ?.coerceIn(1_000L, 600_000L) ?: 8_000L
+                            } catch (_: Exception) {
+                                8_000L
+                            } finally {
+                                runCatching { retriever.release() }
+                            }
+                        } else {
+                            5_000L
+                        }
+
+                        BackgroundClip(
+                            uri = localUri,
+                            kind = kind,
+                            durationMs = durationMs,
+                            muted = true, // Video audio muted by default
+                            volume = 0f,
+                            label = displayName.substringBeforeLast('.').take(18),
+                        )
+                    }.getOrNull()
+                }
+            }
+            if (newClips.isEmpty()) {
+                showToast("Could not import selected background media")
+                return@launch
+            }
+            val latest = _activeProject.value ?: proj
+            updateActiveProject(
+                latest.copy(
+                    media = latest.media.copy(
+                        backgroundClips = latest.media.backgroundClips + newClips,
+                        backgroundHidden = false,
+                    ),
+                ),
+            )
+            val label = when {
+                newClips.size == 1 && newClips.first().kind == BackgroundMediaKind.VIDEO -> "Added muted video background"
+                newClips.size == 1 && newClips.first().kind == BackgroundMediaKind.GIF -> "Added animated GIF background"
+                newClips.size == 1 -> "Added background image"
+                else -> "Added ${newClips.size} clips to background slideshow"
+            }
+            showToast(label)
+        }
     }
 
     fun importCoverUri(uri: Uri) {
@@ -571,45 +686,109 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun autoSyncLyrics() {
+        alignLyricsWithWordSync(retimeLines = true)
+    }
+
+    fun alignLyricsWithWordSync(retimeLines: Boolean = false) {
         val proj = _activeProject.value ?: return
         val lines = proj.lyrics.lines
         if (lines.isEmpty()) {
             generateSectionLyrics()
             return
         }
-        val timeline = audioEngine.spectrumTimeline.value
-        val dur = proj.audio.durationMs.coerceAtLeast(6_000L)
-        val timestamps = timeline?.detectPhraseOnsets(lines.size)
-            ?.takeIf { it.size == lines.size }
-            ?: run {
-                val startMs = (dur * 0.04f).toLong()
-                val endMs = (dur * 0.92f).toLong().coerceAtLeast(startMs + 1000L)
-                val step = (endMs - startMs) / lines.size.coerceAtLeast(1)
-                List(lines.size) { i -> startMs + i * step }
+        viewModelScope.launch {
+            val timeline = audioEngine.spectrumTimeline.value
+            val dur = proj.audio.durationMs.coerceAtLeast(6_000L)
+            val aligned = withContext(Dispatchers.Default) {
+                WordSyncAligner.alignAllLines(lines, dur, timeline, retimeLines = retimeLines)
             }
-        val synced = lines.mapIndexed { i, line ->
-            line.copy(timestampMs = timestamps[i].coerceIn(0L, dur))
+            val latest = _activeProject.value ?: return@launch
+            updateActiveProject(
+                latest.copy(
+                    lyrics = latest.lyrics.copy(
+                        lines = aligned,
+                        enabled = true,
+                        wordLevelKaraoke = true,
+                    ),
+                ),
+            )
+            val wordCount = aligned.sumOf { it.words.size }
+            val action = if (retimeLines) "Auto-synced" else "Word-aligned"
+            showToast("$action ${aligned.size} lines ($wordCount word timings)")
         }
-        updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = synced, enabled = true)))
-        showToast("Auto-synced ${synced.size} lyric lines to audio onsets")
+    }
+
+    fun inspectWhisperModelUri(uri: Uri) {
+        viewModelScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                val resolver = getApplication<Application>().contentResolver
+                val name = resolveDisplayName(uri) ?: "whisper-model.bin"
+                var sizeBytes = 0L
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) sizeBytes = c.getLong(0)
+                    }
+                }
+                val head = ByteArray(4)
+                runCatching {
+                    resolver.openInputStream(uri)?.use { stream ->
+                        var readTotal = 0
+                        while (readTotal < 4) {
+                            val n = stream.read(head, readTotal, 4 - readTotal)
+                            if (n <= 0) break
+                            readTotal += n
+                        }
+                    }
+                }
+                WordSyncAligner.inspectWhisperModelHeader(name, sizeBytes, head)
+            }
+            _whisperModelInfo.value = info
+            showToast(
+                if (info.isValidGgmlHeader) "Verified Whisper ${info.modelTier} .bin header"
+                else "Selected file isn't a GGML/GGUF Whisper model",
+            )
+        }
     }
 
     fun generateSectionLyrics() {
         val proj = _activeProject.value ?: return
-        val dur = proj.audio.durationMs.coerceAtLeast(12_000L)
+        if (_isGeneratingLyrics.value) return
+        val audioUri = proj.audio.audioUri
+        val dur = proj.audio.durationMs.coerceAtLeast(1_000L)
         val timeline = audioEngine.spectrumTimeline.value
-        val sections = timeline?.detectTrackSections()?.takeIf { it.isNotEmpty() } ?: listOf(
-            0L to "Intro — instrumental rise",
-            (dur * 0.14f).toLong() to "Verse I — opening groove",
-            (dur * 0.30f).toLong() to "Pre-Chorus — building energy",
-            (dur * 0.44f).toLong() to "Chorus — main drop",
-            (dur * 0.62f).toLong() to "Verse II — deep atmosphere",
-            (dur * 0.78f).toLong() to "Final Chorus — full spectrum",
-            (dur * 0.90f).toLong() to "Outro — fading out",
-        )
-        val generated = sections.map { (ts, text) -> LyricLine(timestampMs = ts, text = text) }
-        updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = generated, enabled = true)))
-        showToast("Generated ${generated.size} timed song sections offline")
+        _isGeneratingLyrics.value = true
+        showToast("Transcribing lyrics from audio...")
+        viewModelScope.launch {
+            try {
+                when (
+                    val res = AiLyricsTranscriber.transcribeAudio(
+                        context = getApplication(),
+                        audioUri = audioUri,
+                        durationMs = dur,
+                        timeline = timeline,
+                    )
+                ) {
+                    is LyricsTranscriptionResult.Success -> {
+                        val latest = _activeProject.value ?: return@launch
+                        updateActiveProject(
+                            latest.copy(
+                                lyrics = latest.lyrics.copy(
+                                    lines = res.lines,
+                                    enabled = true,
+                                    wordLevelKaraoke = res.wordCount > 0 || latest.lyrics.wordLevelKaraoke,
+                                ),
+                            ),
+                        )
+                        showToast("Transcribed ${res.lines.size} lines (${res.wordCount} synced words)")
+                    }
+                    is LyricsTranscriptionResult.Error -> {
+                        showToast(res.message)
+                    }
+                }
+            } finally {
+                _isGeneratingLyrics.value = false
+            }
+        }
     }
 
     fun spreadLyricsEvenly() {
@@ -632,14 +811,23 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
         if (proj.lyrics.lines.isEmpty()) return
         val dur = proj.audio.durationMs.coerceAtLeast(1_000L)
         val shifted = proj.lyrics.lines.map { line ->
-            line.copy(timestampMs = (line.timestampMs + deltaMs).coerceIn(0L, dur))
+            val nextTs = (line.timestampMs + deltaMs).coerceIn(0L, dur)
+            val nextWords = line.words.map { w ->
+                w.copy(
+                    startMs = (w.startMs + deltaMs).coerceIn(0L, dur),
+                    endMs = (w.endMs + deltaMs).coerceIn(0L, dur),
+                )
+            }
+            line.copy(timestampMs = nextTs, words = nextWords)
         }
         updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = shifted)))
         val sign = if (deltaMs >= 0) "+" else ""
         showToast("Shifted all lyrics by $sign${deltaMs}ms")
     }
 
-    fun importLyricsUri(uri: Uri) {
+    fun importLyricsUri(uri: Uri) = importWhisperOrLyricsUri(uri)
+
+    fun importWhisperOrLyricsUri(uri: Uri) {
         val proj = _activeProject.value ?: return
         viewModelScope.launch {
             val raw = withContext(Dispatchers.IO) {
@@ -649,10 +837,27 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (!raw.isNullOrBlank()) {
                 val parsed = LrcSrtParser.parse(raw)
-                updateActiveProject(proj.copy(lyrics = proj.lyrics.copy(lines = parsed, enabled = parsed.isNotEmpty())))
-                showToast("Imported ${parsed.size} synced lyric lines")
+                val wordCount = parsed.sumOf { it.words.size }
+                if (parsed.isNotEmpty()) {
+                    updateActiveProject(
+                        proj.copy(
+                            lyrics = proj.lyrics.copy(
+                                lines = parsed,
+                                enabled = true,
+                                wordLevelKaraoke = if (wordCount > 0) true else proj.lyrics.wordLevelKaraoke,
+                            ),
+                        ),
+                    )
+                    if (wordCount > 0) {
+                        showToast("Imported ${parsed.size} lines with $wordCount word timestamps")
+                    } else {
+                        showToast("Imported ${parsed.size} synced lyric lines")
+                    }
+                } else {
+                    showToast("No lyric cues found in selected file")
+                }
             } else {
-                showToast("Could not read lyric file")
+                showToast("Could not read lyric/Whisper file")
             }
         }
     }
@@ -781,6 +986,117 @@ class SonoraViewModel(application: Application) : AndroidViewModel(application) 
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull()
+    }
+
+    // --- Text Overlays & Stickers ---
+    fun addTextOverlay(): TextOverlayItem? {
+        val current = _activeProject.value ?: return null
+        val newItem = TextOverlayItem(
+            text = "New Text",
+            offsetY = (-0.14f + (current.textOverlays.size % 3) * 0.08f).coerceIn(-0.4f, 0.4f),
+        )
+        updateActiveProject(current.copy(textOverlays = current.textOverlays + newItem))
+        return newItem
+    }
+
+    fun updateTextOverlay(item: TextOverlayItem) {
+        val current = _activeProject.value ?: return
+        updateActiveProject(
+            current.copy(textOverlays = current.textOverlays.map { if (it.id == item.id) item else it }),
+        )
+    }
+
+    fun deleteTextOverlay(id: String) {
+        val current = _activeProject.value ?: return
+        updateActiveProject(current.copy(textOverlays = current.textOverlays.filterNot { it.id == id }))
+    }
+
+    fun addEmojiSticker(emoji: String): StickerOverlayItem? {
+        val current = _activeProject.value ?: return null
+        val offset = (current.stickers.size % 4) * 0.05f
+        val sticker = StickerOverlayItem(
+            kind = StickerKind.EMOJI,
+            value = emoji,
+            label = emoji,
+            offsetX = (0.18f - offset).coerceIn(-0.38f, 0.38f),
+            offsetY = (-0.18f + offset).coerceIn(-0.38f, 0.38f),
+        )
+        updateActiveProject(current.copy(stickers = current.stickers + sticker))
+        return sticker
+    }
+
+    fun updateSticker(item: StickerOverlayItem) {
+        val current = _activeProject.value ?: return
+        updateActiveProject(
+            current.copy(stickers = current.stickers.map { if (it.id == item.id) item else it }),
+        )
+    }
+
+    fun deleteSticker(id: String) {
+        val current = _activeProject.value ?: return
+        updateActiveProject(current.copy(stickers = current.stickers.filterNot { it.id == id }))
+    }
+
+    fun loadTrendingGifs() {
+        viewModelScope.launch {
+            _gifSearchState.value = GifSearchState.Loading
+            _gifSearchState.value = GifLibraryClient.fetchTrending()
+        }
+    }
+
+    fun searchGifs(query: String) {
+        viewModelScope.launch {
+            _gifSearchState.value = GifSearchState.Loading
+            _gifSearchState.value = GifLibraryClient.search(query)
+        }
+    }
+
+    fun addStickerFromGif(gif: GifStickerResult, onAdded: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _gifCaching.value = true
+            val localUri = GifLibraryClient.cacheGifLocally(getApplication(), gif.gifUrl)
+            _gifCaching.value = false
+            val current = _activeProject.value ?: return@launch
+            if (localUri == null) {
+                showToast("Could not download GIF. Check network connection.")
+                return@launch
+            }
+            val sticker = StickerOverlayItem(
+                kind = StickerKind.GIF_URL,
+                value = localUri,
+                label = gif.title.take(18),
+                scale = 1.15f,
+                offsetX = 0f,
+                offsetY = -0.10f,
+            )
+            updateActiveProject(current.copy(stickers = current.stickers + sticker))
+            onAdded(sticker.id)
+            showToast("Added GIF sticker")
+        }
+    }
+
+    fun importLocalStickerUri(uri: Uri, onAdded: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _gifCaching.value = true
+            val localUri = GifLibraryClient.copyLocalSticker(getApplication(), uri)
+            _gifCaching.value = false
+            val current = _activeProject.value ?: return@launch
+            if (localUri == null) {
+                showToast("Could not import sticker image")
+                return@launch
+            }
+            val sticker = StickerOverlayItem(
+                kind = StickerKind.LOCAL_URI,
+                value = localUri,
+                label = "Sticker",
+                scale = 1.15f,
+                offsetX = 0f,
+                offsetY = -0.10f,
+            )
+            updateActiveProject(current.copy(stickers = current.stickers + sticker))
+            onAdded(sticker.id)
+            showToast("Imported local sticker")
+        }
     }
 
     override fun onCleared() {
