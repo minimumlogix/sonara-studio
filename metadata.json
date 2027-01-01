@@ -1,0 +1,8 @@
+{
+  "name": "Remix Sonora Studio",
+  "description": "Offline audio spectrum and lyric video studio with multi-band FFT reactivity, layered compositor, shader FX, Tap-to-Sync lyrics, and background hardware export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

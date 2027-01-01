@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Sonora Studio</string>
+    <string name="hub_offline_badge">Offline</string>
+    <string name="hub_new_project">New Project</string>
+    <string name="hub_quick_start">Quick Start</string>
+    <string name="hub_templates">Saved Templates</string>
+    <string name="hub_recent_projects">Recent Projects</string>
+    <string name="hub_empty_projects">No projects yet</string>
+    <string name="hub_empty_projects_hint">Tap a Quick Start card or + New Project to launch the studio.</string>
+    <string name="editor_export">Export</string>
+    <string name="editor_safe_zone">Safe Zone</string>
+    <string name="editor_grid">Grid</string>
+    <string name="editor_fullscreen">Fullscreen</string>
+    <string name="editor_undo">Undo</string>
+    <string name="editor_redo">Redo</string>
+    <string name="editor_back">Back</string>
+    <string name="tool_media">Media</string>
+    <string name="tool_spectrum">Spectrum</string>
+    <string name="tool_fx">FX</string>
+    <string name="tool_lyrics">Lyrics</string>
+    <string name="tool_widgets">Widgets</string>
+    <string name="tool_audio">Audio</string>
+    <string name="tool_layers">Layers</string>
+    <string name="export_channel_name">Video Export</string>
+    <string name="export_channel_desc">Shows live progress while Sonora Studio renders your video offline.</string>
+</resources>
